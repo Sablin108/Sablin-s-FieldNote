@@ -1,16 +1,55 @@
+import calendar
 import sqlite3
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, font as tkfont, ttk
 from pathlib import Path
 from datetime import datetime
 from urllib import error, request
+from html import escape
+from io import BytesIO
 import json
 import ctypes
 import re
+import queue
+from concurrent.futures import ThreadPoolExecutor
+
+from openpyxl import Workbook
+from openpyxl.cell.cell import MergedCell
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A3, A4, landscape
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import (
+    HRFlowable,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
 
 
 WINDOW_WIDTH = 1280
 WINDOW_HEIGHT = 800
+PROTOCOL_PAGE_MARGIN_MM = 10
+CONTRACT_DATE_PLACEHOLDER = "ДД/ММ/ГГГГ"
+CONTRACTOR_EXPORT_HEADERS = (
+    "ИНН",
+    "Наименование организации",
+    "Должность руководителя",
+    "ФИО руководителя",
+    "Основание полномочий",
+    "Email",
+    "Номер договора",
+    "Дата договора",
+    "Предмет договора",
+    "Юридический адрес",
+    "Дополнительные ответственные лица",
+)
 
 COLORS = {
     "window": "#111827",
@@ -53,6 +92,25 @@ def _is_valid_inn(value):
             and second_checksum == int(value[-1])
         )
     return False
+
+
+def _fetch_dadata_response(api_request):
+    try:
+        with request.urlopen(api_request, timeout=10) as response:
+            return "success", json.loads(response.read().decode("utf-8"))
+    except error.HTTPError as exception:
+        return (
+            "http_error",
+            f"Сервис вернул HTTP {exception.code}: {exception.reason}",
+        )
+    except (
+        error.URLError,
+        TimeoutError,
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+    ) as exception:
+        return "request_error", str(exception)
 
 
 class _DataBlob(ctypes.Structure):
@@ -144,14 +202,10 @@ def _transform_api_key(value, protect):
 
 class FieldHint(tk.Label):
     def __init__(self, parent, text, hint, **kwargs):
-        super().__init__(
-            parent,
-            text=text,
-            background=COLORS["surface"],
-            foreground=COLORS["text"],
-            font=("Segoe UI", 10),
-            **kwargs,
-        )
+        kwargs.setdefault("background", COLORS["surface"])
+        kwargs.setdefault("foreground", COLORS["text"])
+        kwargs.setdefault("font", ("Segoe UI", 10))
+        super().__init__(parent, text=text, **kwargs)
         self.hint = hint
         self.bind("<Enter>", self._show_hint)
         self.bind("<Leave>", self._hide_hint)
@@ -183,6 +237,20 @@ class FieldHint(tk.Label):
             self.tooltip = None
 
 
+class _ThemedMessageBox:
+    def showinfo(self, title, message, parent=None):
+        return parent._show_app_message(title, message, "info")
+
+    def showwarning(self, title, message, parent=None):
+        return parent._show_app_message(title, message, "warning")
+
+    def showerror(self, title, message, parent=None):
+        return parent._show_app_message(title, message, "error")
+
+
+messagebox = _ThemedMessageBox()
+
+
 class FieldNoteApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -190,6 +258,16 @@ class FieldNoteApp(tk.Tk):
         self.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
         self.minsize(980, 680)
         self.configure(background=COLORS["window"])
+        self._transparent_window_icon = None
+        self._pending_field_saves = {}
+        self._background_results = queue.Queue()
+        self._background_executor = ThreadPoolExecutor(max_workers=4)
+        self._closing = False
+        self._organization_lookup_in_progress = set()
+        self._contractor_lookup_in_progress = set()
+        self.protocol_current_snapshot = None
+        self.protocol_current_id = None
+        self.protocol("WM_DELETE_WINDOW", self._close_application)
 
         try:
             self.tk.call("tk", "scaling", 1.25)
@@ -199,12 +277,18 @@ class FieldNoteApp(tk.Tk):
         self._configure_styles()
         self._init_database()
         self._build_layout()
+        self.after(50, self._process_background_results)
         self.bind_all("<Control-KeyPress>", self._paste_from_keyboard)
         self.bind_all("<Control-KeyRelease>", lambda _event: None)
         self.bind_all("<Shift-KeyPress-Insert>", self._paste_from_keyboard)
         self.bind_all("<MouseWheel>", self._on_mousewheel)
         self.bind_all("<Button-4>", self._on_mousewheel)
         self.bind_all("<Button-5>", self._on_mousewheel)
+        self.bind_all(
+            "<Button-1>",
+            self._close_date_picker_on_outside_click,
+            add="+",
+        )
         self.after(100, self._darken_system_title_bar)
 
     def _paste_from_keyboard(self, event):
@@ -216,6 +300,55 @@ class FieldNoteApp(tk.Tk):
                 return "break"
         return None
 
+    def _schedule_field_save(self, widget, callback):
+        pending = self._pending_field_saves.get(widget)
+        if pending:
+            self.after_cancel(pending[0])
+        after_id = self.after(300, self._run_field_save, widget)
+        self._pending_field_saves[widget] = (after_id, callback)
+
+    def _run_field_save(self, widget):
+        pending = self._pending_field_saves.pop(widget, None)
+        if pending and widget.winfo_exists():
+            pending[1]()
+
+    def _flush_field_save(self, widget, callback=None):
+        pending = self._pending_field_saves.pop(widget, None)
+        if pending:
+            self.after_cancel(pending[0])
+            callback = pending[1]
+        if callback and widget.winfo_exists():
+            callback()
+
+    def _cancel_field_save(self, widget):
+        pending = self._pending_field_saves.pop(widget, None)
+        if pending:
+            self.after_cancel(pending[0])
+
+    def _flush_pending_field_saves(self):
+        for widget in tuple(self._pending_field_saves):
+            self._flush_field_save(widget)
+
+    def _run_in_background(self, worker, callback):
+        future = self._background_executor.submit(worker)
+        future.add_done_callback(
+            lambda completed: self._background_results.put(
+                (callback, completed.result())
+            )
+        )
+
+    def _process_background_results(self):
+        if self._closing:
+            return
+        while True:
+            try:
+                callback, result = self._background_results.get_nowait()
+            except queue.Empty:
+                break
+            callback(result)
+        if self.winfo_exists():
+            self.after(50, self._process_background_results)
+
     def _on_mousewheel(self, event):
         widget = event.widget
         scroll_canvas = None
@@ -226,9 +359,34 @@ class FieldNoteApp(tk.Tk):
             if widget is getattr(self, "contractors_canvas", None):
                 scroll_canvas = self.contractors_canvas
                 break
+            if widget is getattr(self, "protocol_canvas", None):
+                scroll_canvas = self.protocol_canvas
+                break
+            if widget is getattr(self, "protocol_preview_canvas", None):
+                scroll_canvas = self.protocol_preview_canvas
+                break
+            if widget is getattr(self, "protocol_database_canvas", None):
+                scroll_canvas = self.protocol_database_canvas
+                break
+            if widget in getattr(self, "protocol_attendance_canvases", ()):
+                scroll_canvas = widget
+                break
             widget = getattr(widget, "master", None)
         if scroll_canvas is None:
             return None
+
+        if scroll_canvas in (
+            getattr(self, "protocol_canvas", None),
+            getattr(self, "protocol_preview_canvas", None),
+            getattr(self, "protocol_database_canvas", None),
+        ):
+            bounds = scroll_canvas.bbox("all")
+            if (
+                bounds is None
+                or bounds[3] <= scroll_canvas.winfo_height() + 1
+            ):
+                scroll_canvas.yview_moveto(0)
+                return "break"
 
         if getattr(event, "num", None) == 4:
             scroll_units = -1
@@ -238,12 +396,89 @@ class FieldNoteApp(tk.Tk):
             scroll_units = int(-event.delta / 120)
             if scroll_units == 0 and event.delta:
                 scroll_units = -1 if event.delta > 0 else 1
+        if scroll_canvas is self.contractors_canvas:
+            scroll_units *= 3
         scroll_canvas.yview_scroll(scroll_units, "units")
         return "break"
+
+    def _scroll_contractors_horizontally(self, *args):
+        self.contractors_canvas.xview(*args)
+        self.contractors_header_canvas.xview(*args)
+
+    def _update_contractors_scrollregion(self):
+        scrollregion = self.contractors_canvas.bbox("all")
+        self.contractors_canvas.configure(scrollregion=scrollregion)
+        header_bbox = self.contractors_header_canvas.bbox("all")
+        if scrollregion is None:
+            header_scrollregion = (0, 0, 0, 0)
+        elif header_bbox is None:
+            header_scrollregion = (scrollregion[0], 0, scrollregion[2], 0)
+        else:
+            header_scrollregion = (
+                scrollregion[0],
+                header_bbox[1],
+                scrollregion[2],
+                header_bbox[3],
+            )
+        self.contractors_header_canvas.configure(
+            scrollregion=header_scrollregion
+        )
+
+    def _expand_contract_number_column(self, value):
+        required_width = tkfont.Font(
+            self,
+            font=("Segoe UI", 10),
+        ).measure(value) + 56
+        current_width = self._contractor_contract_column_widths[0]
+        if required_width <= current_width:
+            return
+
+        self._contractor_contract_column_widths = (
+            required_width,
+            *self._contractor_contract_column_widths[1:],
+        )
+        self.contractors_header_row.grid_columnconfigure(
+            7,
+            minsize=required_width,
+        )
+        for label in self.contractors_header_row.grid_slaves(row=0, column=7):
+            label.configure(wraplength=required_width - 16)
+        for contractor_row in self.contractors_rows.winfo_children():
+            if contractor_row.winfo_manager() == "grid":
+                contractor_row.grid_columnconfigure(
+                    7,
+                    minsize=required_width,
+                )
+        for contract_frame in self._contractor_contract_frames.values():
+            if not contract_frame.winfo_exists():
+                continue
+            contract_frame.grid_columnconfigure(
+                0,
+                minsize=required_width,
+                weight=1,
+            )
+            for contract_line in contract_frame.winfo_children():
+                if isinstance(contract_line, ttk.Frame):
+                    contract_line.grid_columnconfigure(
+                        0,
+                        minsize=required_width,
+                        weight=1,
+                    )
+        self.after_idle(self._update_contractors_scrollregion)
 
     def _configure_styles(self):
         style = ttk.Style(self)
         style.theme_use("clam")
+        self.option_add("*TCombobox*Listbox.background", COLORS["surface_alt"])
+        self.option_add("*TCombobox*Listbox.foreground", COLORS["text"])
+        self.option_add(
+            "*TCombobox*Listbox.selectBackground",
+            COLORS["accent"],
+        )
+        self.option_add(
+            "*TCombobox*Listbox.selectForeground",
+            "#0B1220",
+        )
 
         style.configure("App.TFrame", background=COLORS["window"])
         style.configure("Sidebar.TFrame", background=COLORS["sidebar"])
@@ -286,6 +521,45 @@ class FieldNoteApp(tk.Tk):
                   bordercolor=[("focus", COLORS["accent"])],
                   lightcolor=[("focus", COLORS["accent"])])
         style.configure(
+            "Dark.TSpinbox",
+            fieldbackground=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            background=COLORS["surface_alt"],
+            bordercolor=COLORS["border"],
+            lightcolor=COLORS["border"],
+            darkcolor=COLORS["border"],
+            arrowcolor=COLORS["muted"],
+            insertcolor=COLORS["text"],
+            padding=(6, 8),
+        )
+        style.map(
+            "Dark.TSpinbox",
+            bordercolor=[("focus", COLORS["accent"])],
+            lightcolor=[("focus", COLORS["accent"])],
+        )
+        style.configure(
+            "Dark.TCombobox",
+            fieldbackground=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            background=COLORS["surface_alt"],
+            bordercolor=COLORS["border"],
+            lightcolor=COLORS["border"],
+            darkcolor=COLORS["border"],
+            arrowcolor=COLORS["muted"],
+        )
+        style.map(
+            "Dark.TCombobox",
+            fieldbackground=[
+                ("readonly", COLORS["surface_alt"]),
+                ("disabled", COLORS["surface"]),
+            ],
+            foreground=[
+                ("readonly", COLORS["text"]),
+                ("disabled", COLORS["muted"]),
+            ],
+            bordercolor=[("focus", COLORS["accent"])],
+        )
+        style.configure(
             "FieldNote.Vertical.TScrollbar",
             background=COLORS["surface_alt"],
             troughcolor=COLORS["window"],
@@ -295,6 +569,25 @@ class FieldNoteApp(tk.Tk):
             lightcolor=COLORS["surface_alt"],
             relief="flat",
             width=12,
+        )
+        style.configure(
+            "TScrollbar",
+            background=COLORS["surface_alt"],
+            troughcolor=COLORS["window"],
+            bordercolor=COLORS["border"],
+            arrowcolor=COLORS["muted"],
+            darkcolor=COLORS["surface_alt"],
+            lightcolor=COLORS["surface_alt"],
+            relief="flat",
+            width=12,
+        )
+        style.map(
+            "TScrollbar",
+            background=[
+                ("pressed", COLORS["accent_hover"]),
+                ("active", COLORS["accent"]),
+            ],
+            arrowcolor=[("active", COLORS["text"])],
         )
         style.map(
             "FieldNote.Vertical.TScrollbar",
@@ -324,23 +617,86 @@ class FieldNoteApp(tk.Tk):
             arrowcolor=[("active", COLORS["text"])],
         )
 
-    def _darken_system_title_bar(self):
+    def _darken_system_title_bar(self, window=None):
         if not hasattr(ctypes, "windll"):
             return
-        hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+        window = window or self
+        get_parent = ctypes.windll.user32.GetParent
+        get_parent.argtypes = [ctypes.c_void_p]
+        get_parent.restype = ctypes.c_void_p
+        hwnd = get_parent(window.winfo_id())
         value = ctypes.c_int(1)
+        set_window_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        set_window_attribute.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
         for attribute in (20, 19):
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            set_window_attribute(
                 hwnd,
                 attribute,
                 ctypes.byref(value),
                 ctypes.sizeof(value),
             )
-        WM_SETICON = 0x0080
-        ICON_BIG = 1
-        ICON_SMALL = 0
-        ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, 0)
-        ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, 0)
+        if self._transparent_window_icon is None:
+            mask_size = 32 * 32 // 8
+            and_mask = (ctypes.c_ubyte * mask_size)(*([0xFF] * mask_size))
+            xor_mask = (ctypes.c_ubyte * mask_size)(*([0] * mask_size))
+            create_icon = ctypes.windll.user32.CreateIcon
+            create_icon.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_ubyte,
+                ctypes.c_ubyte,
+                ctypes.POINTER(ctypes.c_ubyte),
+                ctypes.POINTER(ctypes.c_ubyte),
+            ]
+            create_icon.restype = ctypes.c_void_p
+            self._transparent_window_icon = create_icon(
+                None,
+                32,
+                32,
+                1,
+                1,
+                and_mask,
+                xor_mask,
+            )
+            if not self._transparent_window_icon:
+                raise OSError("Не удалось создать прозрачный значок окна.")
+        send_message = ctypes.windll.user32.SendMessageW
+        send_message.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        ]
+        send_message.restype = ctypes.c_ssize_t
+        send_message(
+            hwnd,
+            0x0080,
+            1,
+            self._transparent_window_icon,
+        )
+        send_message(
+            hwnd,
+            0x0080,
+            0,
+            self._transparent_window_icon,
+        )
+
+    def _close_application(self):
+        self._closing = True
+        self._flush_pending_field_saves()
+        icon_handle = self._transparent_window_icon
+        self.destroy()
+        if icon_handle:
+            destroy_icon = ctypes.windll.user32.DestroyIcon
+            destroy_icon.argtypes = [ctypes.c_void_p]
+            destroy_icon.restype = ctypes.c_int
+            destroy_icon(icon_handle)
 
     def _init_database(self):
         with sqlite3.connect(DB_PATH) as connection:
@@ -371,6 +727,7 @@ class FieldNoteApp(tk.Tk):
                     organization_name TEXT NOT NULL,
                     director_position TEXT NOT NULL,
                     director_full_name TEXT NOT NULL,
+                    director_basis TEXT NOT NULL DEFAULT '',
                     email TEXT NOT NULL,
                     contract_number TEXT NOT NULL,
                     contract_date TEXT NOT NULL,
@@ -379,6 +736,82 @@ class FieldNoteApp(tk.Tk):
                     sort_order INTEGER NOT NULL,
                     last_lookup_inn TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                )
+                """
+            )
+            contractor_columns = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(contractors)"
+                )
+            }
+            if "director_basis" not in contractor_columns:
+                connection.execute(
+                    """
+                    ALTER TABLE contractors
+                    ADD COLUMN director_basis TEXT NOT NULL DEFAULT ''
+                    """
+                )
+            if "is_our_organization" not in contractor_columns:
+                connection.execute(
+                    """
+                    ALTER TABLE contractors
+                    ADD COLUMN is_our_organization INTEGER NOT NULL DEFAULT 0
+                    """
+                )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS contractor_responsible_persons (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    contractor_id INTEGER NOT NULL,
+                    position TEXT NOT NULL DEFAULT '',
+                    full_name TEXT NOT NULL,
+                    authority_document TEXT NOT NULL,
+                    email TEXT NOT NULL DEFAULT '',
+                    sort_order INTEGER NOT NULL
+                )
+                """
+            )
+            responsible_person_columns = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(contractor_responsible_persons)"
+                )
+            }
+            if "position" not in responsible_person_columns:
+                connection.execute(
+                    """
+                    ALTER TABLE contractor_responsible_persons
+                    ADD COLUMN position TEXT NOT NULL DEFAULT ''
+                    """
+                )
+            if "email" not in responsible_person_columns:
+                connection.execute(
+                    """
+                    ALTER TABLE contractor_responsible_persons
+                    ADD COLUMN email TEXT NOT NULL DEFAULT ''
+                    """
+                )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS contractor_contracts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    contractor_id INTEGER NOT NULL,
+                    contract_number TEXT NOT NULL,
+                    contract_date TEXT NOT NULL,
+                    contract_subject TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS protocols (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    protocol_number TEXT NOT NULL,
+                    protocol_date TEXT NOT NULL,
+                    snapshot_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
                 )
                 """
             )
@@ -420,6 +853,31 @@ class FieldNoteApp(tk.Tk):
 
         nav = ttk.Frame(sidebar, style="Sidebar.TFrame")
         nav.pack(fill="x", padx=12, pady=18)
+        self.empty_page_nav_buttons = {}
+        for page_name, label in (
+            ("create_protocol", "Создать протокол"),
+            ("protocol_database", "База протоколов"),
+            ("analytics", "Аналитика"),
+        ):
+            button = tk.Button(
+                nav,
+                text=label,
+                command=lambda name=page_name: self._show_page(name),
+                background=COLORS["sidebar"],
+                foreground=COLORS["sidebar_muted"],
+                activebackground=COLORS["sidebar"],
+                activeforeground=COLORS["sidebar_text"],
+                anchor="w",
+                relief="flat",
+                borderwidth=0,
+                padx=12,
+                pady=11,
+                font=("Segoe UI", 10),
+                cursor="hand2",
+            )
+            button.pack(fill="x", pady=(0, 4))
+            self.empty_page_nav_buttons[page_name] = button
+
         self.reference_nav_button = tk.Button(
             nav,
             text="Справочник",
@@ -454,6 +912,11 @@ class FieldNoteApp(tk.Tk):
             cursor="hand2",
         )
         self.settings_nav_button.pack(fill="x", pady=(4, 0))
+        self.navigation_buttons = {
+            **self.empty_page_nav_buttons,
+            "reference": self.reference_nav_button,
+            "settings": self.settings_nav_button,
+        }
 
         main = ttk.Frame(self, style="App.TFrame")
         main.grid(row=0, column=1, sticky="nsew")
@@ -461,6 +924,7 @@ class FieldNoteApp(tk.Tk):
         main.rowconfigure(2, weight=1)
 
         header = ttk.Frame(main, style="App.TFrame")
+        self.reference_header = header
         header.grid(row=0, column=0, sticky="ew", padx=32, pady=(26, 18))
         ttk.Label(header, text="Справочник", style="PageTitle.TLabel").pack(anchor="w")
         ttk.Label(
@@ -470,6 +934,7 @@ class FieldNoteApp(tk.Tk):
         ).pack(anchor="w", pady=(4, 0))
 
         tabs = ttk.Frame(main, style="App.TFrame")
+        self.reference_tabs = tabs
         tabs.grid(row=1, column=0, sticky="ew", padx=32)
 
         self.object_tab = tk.Frame(tabs, background=COLORS["window"])
@@ -514,6 +979,7 @@ class FieldNoteApp(tk.Tk):
         self.contractors_tab_underline.pack(fill="x")
 
         content = ttk.Frame(main, style="App.TFrame")
+        self.reference_content = content
         content.grid(row=2, column=0, sticky="nsew", padx=32, pady=(14, 32))
 
         card = tk.Frame(
@@ -532,13 +998,2502 @@ class FieldNoteApp(tk.Tk):
         self._build_object_page()
         self._build_contractors_page()
         self._build_settings_page(main)
+        self.empty_pages = {
+            "create_protocol": self._build_protocol_page(
+                main,
+            ),
+            "protocol_database": self._build_protocol_database_page(main),
+            "analytics": self._build_empty_page(
+                main,
+                "Аналитика",
+            ),
+        }
 
         self.object_tab_label.bind("<Button-1>", lambda _event: self._show_tab("object"))
         self.object_tab.bind("<Button-1>", lambda _event: self._show_tab("object"))
         self.contractors_tab_label.bind("<Button-1>", lambda _event: self._show_tab("contractors"))
         self.contractors_tab.bind("<Button-1>", lambda _event: self._show_tab("contractors"))
-        self._show_page("reference")
+        self._show_page("create_protocol")
         self._show_tab("object")
+
+    def _show_app_message(self, title, message, kind):
+        dialog = tk.Toplevel(self)
+        dialog.title(title)
+        dialog.configure(background=COLORS["window"])
+        dialog.resizable(False, False)
+        dialog.transient(self)
+
+        accent = {
+            "info": COLORS["accent"],
+            "warning": "#FBBF24",
+            "error": "#F87171",
+        }[kind]
+        content = tk.Frame(
+            dialog,
+            background=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+            padx=22,
+            pady=20,
+        )
+        content.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Label(
+            content,
+            text=title,
+            background=COLORS["surface"],
+            foreground=accent,
+            font=("Segoe UI", 11, "bold"),
+            anchor="w",
+            justify="left",
+            wraplength=480,
+        ).pack(fill="x")
+        tk.Label(
+            content,
+            text=message,
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 10),
+            anchor="w",
+            justify="left",
+            wraplength=480,
+        ).pack(fill="x", pady=(10, 18))
+        tk.Button(
+            content,
+            text="Понятно",
+            command=dialog.destroy,
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=18,
+            pady=8,
+            cursor="hand2",
+        ).pack(anchor="e")
+        dialog.bind("<Return>", lambda _event: dialog.destroy())
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - dialog.winfo_reqwidth()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - dialog.winfo_reqheight()) // 2
+        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self._darken_system_title_bar(dialog)
+        dialog.grab_set()
+        dialog.focus_set()
+        self.wait_window(dialog)
+
+    @staticmethod
+    def _widget_is_within(widget, parent):
+        while widget is not None:
+            if widget == parent:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
+
+    def _close_date_picker_on_outside_click(self, event):
+        popup = getattr(self, "_date_picker_popup", None)
+        if not popup or not popup.winfo_exists():
+            return
+        def close_if_outside():
+            if getattr(self, "_date_picker_popup", None) is not popup:
+                return
+            clicked_in_popup = self._widget_is_within(event.widget, popup)
+            if clicked_in_popup:
+                return
+            popup.destroy()
+            self._date_picker_popup = None
+            self._date_picker_entry = None
+
+        self.after_idle(close_if_outside)
+
+    def _build_empty_page(self, parent, title):
+        page = ttk.Frame(parent, style="App.TFrame")
+        page.grid(
+            row=0,
+            column=0,
+            rowspan=3,
+            sticky="nsew",
+        )
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(1, weight=1)
+
+        header = ttk.Frame(page, style="App.TFrame")
+        header.grid(row=0, column=0, sticky="ew", padx=32, pady=(26, 18))
+        ttk.Label(
+            header,
+            text=title,
+            style="PageTitle.TLabel",
+        ).pack(anchor="w")
+        content = tk.Frame(
+            page,
+            background=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        content.grid(
+            row=1,
+            column=0,
+            sticky="nsew",
+            padx=32,
+            pady=(14, 32),
+        )
+        page.grid_remove()
+        return page
+
+    def _build_protocol_database_page(self, parent):
+        page = ttk.Frame(parent, style="App.TFrame")
+        page.grid(
+            row=0,
+            column=0,
+            rowspan=3,
+            sticky="nsew",
+        )
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(1, weight=1)
+
+        header = ttk.Frame(page, style="App.TFrame")
+        header.grid(row=0, column=0, sticky="ew", padx=32, pady=(26, 18))
+        ttk.Label(
+            header,
+            text="База протоколов",
+            style="PageTitle.TLabel",
+        ).pack(anchor="w")
+        content = tk.Frame(
+            page,
+            background=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        content.grid(
+            row=1,
+            column=0,
+            sticky="nsew",
+            padx=32,
+            pady=(14, 32),
+        )
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(0, weight=1)
+        self.protocol_database_canvas = tk.Canvas(
+            content,
+            background=COLORS["surface"],
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.protocol_database_canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(
+            content,
+            orient="vertical",
+            command=self.protocol_database_canvas.yview,
+            style="FieldNote.Vertical.TScrollbar",
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.protocol_database_canvas.configure(yscrollcommand=scrollbar.set)
+        self.protocol_database_rows = ttk.Frame(
+            self.protocol_database_canvas,
+            style="Surface.TFrame",
+            padding=20,
+        )
+        self.protocol_database_window = self.protocol_database_canvas.create_window(
+            (0, 0),
+            window=self.protocol_database_rows,
+            anchor="nw",
+        )
+        self.protocol_database_rows.bind(
+            "<Configure>",
+            lambda _event: self.protocol_database_canvas.configure(
+                scrollregion=self.protocol_database_canvas.bbox("all")
+            ),
+        )
+        self.protocol_database_canvas.bind(
+            "<Configure>",
+            lambda event: self.protocol_database_canvas.itemconfigure(
+                self.protocol_database_window,
+                width=event.width,
+            ),
+        )
+        page.grid_remove()
+        return page
+
+    def _build_protocol_page(self, parent):
+        page = ttk.Frame(parent, style="App.TFrame")
+        page.grid(
+            row=0,
+            column=0,
+            rowspan=3,
+            sticky="nsew",
+        )
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(1, weight=1)
+
+        header = ttk.Frame(page, style="App.TFrame")
+        header.grid(row=0, column=0, sticky="ew", padx=32, pady=(26, 18))
+        ttk.Label(
+            header,
+            text="Создать протокол",
+            style="PageTitle.TLabel",
+        ).pack(anchor="w")
+        self.protocol_step_header = ttk.Label(
+            header,
+            text="Шаг 1 из 3 · Общие данные протокола",
+            style="PageSubtitle.TLabel",
+        )
+        self.protocol_step_header.pack(anchor="w", pady=(4, 0))
+
+        card = tk.Frame(
+            page,
+            background=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        card.grid(
+            row=1,
+            column=0,
+            sticky="nsew",
+            padx=32,
+            pady=(14, 32),
+        )
+        card.columnconfigure(0, weight=1)
+        card.rowconfigure(0, weight=1)
+
+        self.protocol_step_one = ttk.Frame(card, style="Surface.TFrame")
+        self.protocol_step_two = ttk.Frame(card, style="Surface.TFrame")
+        self.protocol_step_three = ttk.Frame(
+            card,
+            style="Surface.TFrame",
+        )
+        self.protocol_step_preview = ttk.Frame(
+            card,
+            style="Surface.TFrame",
+        )
+        for step in (
+            self.protocol_step_one,
+            self.protocol_step_two,
+            self.protocol_step_three,
+            self.protocol_step_preview,
+        ):
+            step.grid(row=0, column=0, sticky="nsew", padx=24, pady=24)
+            step.columnconfigure(0, weight=1)
+        self.protocol_step_one.rowconfigure(2, weight=1)
+        self.protocol_step_two.rowconfigure(1, weight=1)
+        self.protocol_step_three.rowconfigure(1, weight=1)
+        self.protocol_step_preview.rowconfigure(0, weight=1)
+
+        ttk.Label(
+            self.protocol_step_one,
+            text="Общие данные протокола",
+            style="Section.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+
+        fields = ttk.Frame(self.protocol_step_one, style="Surface.TFrame")
+        fields.grid(row=1, column=0, sticky="new", pady=(14, 0))
+        for column in range(4):
+            fields.columnconfigure(column, weight=1, uniform="protocol_fields")
+        for column, label in enumerate(
+            (
+                "Номер протокола",
+                "Дата протокола",
+                "Дата следующего совещания",
+                "Время совещания",
+            )
+        ):
+            tk.Label(
+                fields,
+                text=label,
+                background=COLORS["surface"],
+                foreground=COLORS["muted"],
+                font=("Segoe UI", 9),
+                anchor="w",
+            ).grid(
+                row=0,
+                column=column,
+                sticky="w",
+                padx=(0, 12),
+                pady=(0, 5),
+            )
+        number_field = ttk.Frame(fields, style="Surface.TFrame")
+        number_field.grid(row=1, column=0, sticky="ew", padx=(0, 16))
+        tk.Label(
+            number_field,
+            text="№",
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 10),
+            padx=8,
+            pady=6,
+        ).pack(side="left")
+        self.protocol_number_entry = ttk.Entry(
+            number_field,
+            style="Dark.TEntry",
+        )
+        self.protocol_number_entry.pack(side="left", fill="x", expand=True)
+
+        protocol_date_field = ttk.Frame(fields, style="Surface.TFrame")
+        protocol_date_field.grid(row=1, column=1, sticky="ew")
+        self.protocol_date_entry = ttk.Entry(
+            protocol_date_field,
+            style="Dark.TEntry",
+        )
+        self.protocol_date_entry.pack(side="left", fill="x", expand=True)
+        self._set_protocol_date_placeholder(
+            self.protocol_date_entry,
+            "ДД/ММ/ГГГГ",
+        )
+        self._bind_date_picker(self.protocol_date_entry)
+        self.protocol_today_var = tk.BooleanVar(value=False)
+        self.protocol_date_entry.bind(
+            "<KeyRelease>",
+            lambda _event: self.protocol_today_var.set(False),
+            add="+",
+        )
+        self.protocol_date_entry.bind(
+            "<<DateSelected>>",
+            lambda _event: self.protocol_today_var.set(False),
+        )
+        today_checkbox = tk.Checkbutton(
+            fields,
+            text="Сегодня",
+            variable=self.protocol_today_var,
+            command=self._set_protocol_date_today,
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["surface"],
+            activeforeground=COLORS["text"],
+            selectcolor=COLORS["surface_alt"],
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        today_checkbox.grid(row=2, column=1, sticky="w", pady=(9, 0))
+
+        next_meeting_field = ttk.Frame(fields, style="Surface.TFrame")
+        next_meeting_field.grid(
+            row=1,
+            column=2,
+            sticky="ew",
+            padx=(0, 12),
+        )
+        self.next_meeting_date_entry = ttk.Entry(
+            next_meeting_field,
+            style="Dark.TEntry",
+        )
+        self.next_meeting_date_entry.pack(side="left", fill="x", expand=True)
+        self._set_protocol_date_placeholder(
+            self.next_meeting_date_entry,
+            "ДД/ММ/ГГГГ",
+        )
+        self._bind_date_picker(self.next_meeting_date_entry)
+
+        time_field = ttk.Frame(fields, style="Surface.TFrame")
+        time_field.grid(row=1, column=3, sticky="w")
+        self.meeting_hour_var = tk.StringVar(value="09")
+        self.meeting_minute_var = tk.StringVar(value="00")
+        ttk.Spinbox(
+            time_field,
+            from_=0,
+            to=23,
+            wrap=True,
+            width=3,
+            format="%02.0f",
+            textvariable=self.meeting_hour_var,
+            style="Dark.TSpinbox",
+            justify="center",
+        ).pack(side="left")
+        tk.Label(
+            time_field,
+            text=":",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 12, "bold"),
+            padx=6,
+        ).pack(side="left")
+        ttk.Spinbox(
+            time_field,
+            from_=0,
+            to=59,
+            wrap=True,
+            width=3,
+            format="%02.0f",
+            textvariable=self.meeting_minute_var,
+            style="Dark.TSpinbox",
+            justify="center",
+        ).pack(side="left")
+        tk.Label(
+            time_field,
+            text="24 ч",
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9),
+            padx=6,
+        ).pack(side="left")
+
+        first_actions = ttk.Frame(self.protocol_step_one, style="Surface.TFrame")
+        first_actions.grid(row=2, column=0, sticky="sew", pady=(32, 0))
+        first_actions.rowconfigure(0, weight=1)
+        first_actions.columnconfigure(0, weight=1)
+        tk.Button(
+            first_actions,
+            text="Следующий шаг",
+            command=lambda: self._show_protocol_step(2),
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        ).grid(row=0, column=0, sticky="se")
+
+        ttk.Label(
+            self.protocol_step_two,
+            text="Поручения текущего протокола",
+            style="Section.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        table = ttk.Frame(self.protocol_step_two, style="Surface.TFrame")
+        table.grid(row=1, column=0, sticky="nsew", pady=(14, 0))
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(1, weight=1)
+        headers = (
+            "№ п/п",
+            "Содержание поручения",
+            "Организация",
+            "Ответственное лицо",
+            "Срок выполнения",
+            "Договор подряда",
+        )
+        header_row = ttk.Frame(table, style="Surface.TFrame")
+        self.protocol_table_header = header_row
+        self.protocol_table_header_labels = []
+        header_row.grid(row=0, column=0, sticky="ew", padx=(0, 12))
+        column_weights = (1, 4, 3, 3, 3, 5)
+        for column, title in enumerate(headers):
+            header_row.columnconfigure(
+                column,
+                weight=column_weights[column],
+                uniform="protocol_columns",
+            )
+            cell = tk.Frame(
+                header_row,
+                background=COLORS["surface_alt"],
+                highlightbackground=COLORS["border"],
+                highlightthickness=1,
+            )
+            cell.grid(row=0, column=column, sticky="nsew")
+            header_label = tk.Label(
+                cell,
+                text=title,
+                width=1,
+                background=COLORS["surface_alt"],
+                foreground=COLORS["text"],
+                font=("Segoe UI", 9, "bold"),
+                justify="left",
+                anchor="w",
+                wraplength=150,
+                padx=10,
+                pady=12,
+            )
+            header_label.pack(fill="both", expand=True)
+            self.protocol_table_header_labels.append(header_label)
+
+        body = ttk.Frame(table, style="Surface.TFrame")
+        body.grid(row=1, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        self.protocol_canvas = tk.Canvas(
+            body,
+            background=COLORS["surface"],
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.protocol_canvas.grid(row=0, column=0, sticky="nsew")
+        protocol_scrollbar = ttk.Scrollbar(
+            body,
+            orient="vertical",
+            command=self.protocol_canvas.yview,
+            style="FieldNote.Vertical.TScrollbar",
+        )
+        self.protocol_scrollbar = protocol_scrollbar
+        protocol_scrollbar.grid(row=0, column=1, sticky="ns")
+        protocol_scrollbar.grid_remove()
+        self.protocol_canvas.configure(yscrollcommand=protocol_scrollbar.set)
+        self.protocol_rows_frame = ttk.Frame(
+            self.protocol_canvas,
+            style="Surface.TFrame",
+        )
+        self.protocol_rows_frame.columnconfigure(0, weight=1)
+        self.protocol_rows_window = self.protocol_canvas.create_window(
+            (0, 0),
+            window=self.protocol_rows_frame,
+            anchor="nw",
+        )
+        self.protocol_rows_frame.bind(
+            "<Configure>",
+            lambda _event: self._update_protocol_table_scrollregion(),
+        )
+        self.protocol_canvas.bind("<Configure>", self._resize_protocol_table)
+        self.protocol_organizations = self._load_protocol_organizations()
+        self.protocol_rows = []
+        self.protocol_row_counter = 0
+        self._add_protocol_row()
+
+        second_actions = ttk.Frame(self.protocol_step_two, style="Surface.TFrame")
+        second_actions.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        tk.Button(
+            second_actions,
+            text="+ Добавить поручение",
+            command=self._add_protocol_row,
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=14,
+            pady=8,
+            cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            second_actions,
+            text="Следующий шаг",
+            command=self._validate_protocol_step_two,
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        ).pack(side="right", padx=(8, 0))
+        tk.Button(
+            second_actions,
+            text="Вернуться к прошлому шагу",
+            command=lambda: self._show_protocol_step(1),
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        ).pack(side="right")
+
+        ttk.Label(
+            self.protocol_step_three,
+            text="Выбери отсутствующие на совещании организации",
+            style="Section.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        attendance_columns = ttk.Frame(
+            self.protocol_step_three,
+            style="Surface.TFrame",
+        )
+        attendance_columns.grid(
+            row=1,
+            column=0,
+            sticky="nsew",
+            pady=(14, 0),
+        )
+        for attendance_column in (0, 1):
+            attendance_columns.columnconfigure(
+                attendance_column,
+                weight=1,
+                uniform="attendance",
+            )
+        self.protocol_attendance_canvases = []
+        for column, (title, canvas_attribute, rows_attribute) in enumerate(
+            (
+                (
+                    "Присутствовали на совещании",
+                    "protocol_present_canvas",
+                    "protocol_present_rows",
+                ),
+                (
+                    "Отсутствовали на совещании",
+                    "protocol_absent_canvas",
+                    "protocol_absent_rows",
+                ),
+            )
+        ):
+            attendance_panel = tk.Frame(
+                attendance_columns,
+                background=COLORS["surface"],
+                highlightbackground=COLORS["border"],
+                highlightthickness=1,
+            )
+            attendance_panel.grid(
+                row=0,
+                column=column,
+                sticky="nsew",
+                padx=(0, 8) if column == 0 else (8, 0),
+            )
+            attendance_panel.rowconfigure(1, weight=1)
+            attendance_panel.columnconfigure(0, weight=1)
+            tk.Label(
+                attendance_panel,
+                text=title,
+                background=COLORS["surface_alt"],
+                foreground=COLORS["text"],
+                font=("Segoe UI", 10, "bold"),
+                anchor="w",
+                padx=12,
+                pady=10,
+            ).grid(row=0, column=0, columnspan=2, sticky="ew")
+            attendance_canvas = tk.Canvas(
+                attendance_panel,
+                background=COLORS["surface"],
+                highlightthickness=0,
+                borderwidth=0,
+            )
+            attendance_canvas.grid(row=1, column=0, sticky="nsew")
+            attendance_scrollbar = ttk.Scrollbar(
+                attendance_panel,
+                orient="vertical",
+                command=attendance_canvas.yview,
+                style="FieldNote.Vertical.TScrollbar",
+            )
+            attendance_scrollbar.grid(row=1, column=1, sticky="ns")
+            attendance_canvas.configure(
+                yscrollcommand=attendance_scrollbar.set,
+            )
+            attendance_rows = ttk.Frame(
+                attendance_canvas,
+                style="Surface.TFrame",
+            )
+            attendance_window = attendance_canvas.create_window(
+                (0, 0),
+                window=attendance_rows,
+                anchor="nw",
+            )
+            attendance_rows.bind(
+                "<Configure>",
+                lambda _event, canvas=attendance_canvas:
+                canvas.configure(scrollregion=canvas.bbox("all")),
+            )
+            attendance_canvas.bind(
+                "<Configure>",
+                lambda event, canvas=attendance_canvas, window=attendance_window:
+                canvas.itemconfigure(window, width=event.width),
+            )
+            setattr(self, canvas_attribute, attendance_canvas)
+            setattr(self, rows_attribute, attendance_rows)
+            self.protocol_attendance_canvases.append(attendance_canvas)
+
+        third_actions = ttk.Frame(
+            self.protocol_step_three,
+            style="Surface.TFrame",
+        )
+        third_actions.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        tk.Button(
+            third_actions,
+            text="Вернуться к поручениям",
+            command=lambda: self._show_protocol_step(2),
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        ).pack(side="right")
+        tk.Button(
+            third_actions,
+            text="Сформировать протокол",
+            command=self._show_protocol_preview,
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        ).pack(side="right", padx=(8, 0))
+
+        preview_body = ttk.Frame(
+            self.protocol_step_preview,
+            style="Surface.TFrame",
+        )
+        preview_body.grid(row=0, column=0, sticky="nsew")
+        preview_body.columnconfigure(0, weight=1)
+        preview_body.rowconfigure(0, weight=1)
+        self.protocol_preview_canvas = tk.Canvas(
+            preview_body,
+            background=COLORS["surface"],
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.protocol_preview_canvas.grid(row=0, column=0, sticky="nsew")
+        preview_scrollbar = ttk.Scrollbar(
+            preview_body,
+            orient="vertical",
+            command=self.protocol_preview_canvas.yview,
+            style="FieldNote.Vertical.TScrollbar",
+        )
+        preview_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.protocol_preview_canvas.configure(
+            yscrollcommand=preview_scrollbar.set,
+        )
+        self.protocol_preview_page_width = round(
+            self.winfo_fpixels("210m")
+        )
+        self.protocol_preview_page_margin = round(
+            self.winfo_fpixels(f"{PROTOCOL_PAGE_MARGIN_MM}m")
+        )
+        document = tk.Frame(
+            self.protocol_preview_canvas,
+            background=COLORS["surface"],
+            padx=self.protocol_preview_page_margin,
+            pady=self.protocol_preview_page_margin,
+        )
+        self.protocol_preview_document = document
+        self.protocol_preview_window = self.protocol_preview_canvas.create_window(
+            (0, 0),
+            window=document,
+            anchor="nw",
+        )
+        document.bind(
+            "<Configure>",
+            lambda _event: self.protocol_preview_canvas.configure(
+                scrollregion=self.protocol_preview_canvas.bbox("all")
+            ),
+        )
+        self.protocol_preview_canvas.bind(
+            "<Configure>",
+            self._resize_protocol_preview_canvas,
+        )
+        document.columnconfigure(0, weight=1)
+        self.protocol_preview_labels = []
+        self.protocol_preview_table_labels = []
+
+        def add_preview_label(row, font, grid_pady=(0, 8), **options):
+            label = tk.Label(
+                document,
+                text="",
+                background=COLORS["surface"],
+                foreground=COLORS["text"],
+                font=font,
+                wraplength=900,
+                **options,
+            )
+            label.grid(row=row, column=0, sticky="ew", pady=grid_pady)
+            self.protocol_preview_labels.append(label)
+            return label
+
+        self.protocol_preview_organization_name = add_preview_label(
+            0,
+            ("Times New Roman", 21, "bold"),
+            justify="center",
+        )
+        self.protocol_preview_short_name = add_preview_label(
+            1,
+            ("Times New Roman", 21, "bold"),
+            justify="center",
+        )
+        tk.Frame(
+            document,
+            height=1,
+            background=COLORS["border"],
+        ).grid(row=2, column=0, sticky="ew", pady=(4, 10))
+        self.protocol_preview_address = add_preview_label(
+            3,
+            ("Times New Roman", 9),
+            justify="center",
+            grid_pady=(0, 0),
+        )
+        self.protocol_preview_requisites = add_preview_label(
+            4,
+            ("Times New Roman", 9),
+            justify="center",
+            grid_pady=(0, 0),
+        )
+        self.protocol_preview_title = add_preview_label(
+            6,
+            ("Times New Roman", 11, "bold"),
+            justify="center",
+            grid_pady=(24, 8),
+        )
+        date_number_row = tk.Frame(
+            document,
+            background=COLORS["surface"],
+        )
+        date_number_row.grid(row=7, column=0, sticky="ew", pady=(12, 4))
+        date_number_row.columnconfigure(0, weight=1)
+        date_number_row.columnconfigure(1, weight=1)
+        self.protocol_preview_date = tk.Label(
+            date_number_row,
+            text="",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Times New Roman", 11, "bold"),
+            anchor="w",
+        )
+        self.protocol_preview_date.grid(row=0, column=0, sticky="w")
+        self.protocol_preview_number = tk.Label(
+            date_number_row,
+            text="",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Times New Roman", 11, "bold"),
+            anchor="e",
+        )
+        self.protocol_preview_number.grid(row=0, column=1, sticky="e")
+        self.protocol_preview_city = add_preview_label(
+            8,
+            ("Times New Roman", 11),
+            justify="center",
+        )
+        self.protocol_preview_meeting_text = add_preview_label(
+            9,
+            ("Times New Roman", 11),
+            justify="left",
+            anchor="w",
+            grid_pady=(12, 0),
+        )
+        self.protocol_preview_responsible_people = add_preview_label(
+            10,
+            ("Times New Roman", 11),
+            justify="left",
+            anchor="w",
+            grid_pady=(12, 4),
+        )
+        self.protocol_preview_resolution_title = add_preview_label(
+            11,
+            ("Times New Roman", 11, "bold"),
+            justify="left",
+            anchor="w",
+            grid_pady=(12, 4),
+        )
+        self.protocol_preview_table = tk.Frame(
+            document,
+            background=COLORS["surface"],
+        )
+        self.protocol_preview_table.grid(
+            row=12,
+            column=0,
+            sticky="ew",
+            pady=(0, 16),
+        )
+        for column, weight in enumerate((1, 5, 5, 2)):
+            self.protocol_preview_table.columnconfigure(
+                column,
+                weight=weight,
+                uniform="protocol_preview_columns",
+            )
+        self.protocol_preview_permanent_note = add_preview_label(
+            13,
+            ("Times New Roman", 11),
+            justify="left",
+            anchor="w",
+            grid_pady=(0, 12),
+        )
+        self.protocol_preview_absence_text = add_preview_label(
+            14,
+            ("Times New Roman", 11),
+            justify="left",
+            anchor="w",
+            grid_pady=(0, 8),
+        )
+        self.protocol_preview_contract_text = add_preview_label(
+            15,
+            ("Times New Roman", 11),
+            justify="left",
+            anchor="w",
+            grid_pady=(0, 12),
+        )
+        self.protocol_preview_object_signatures = tk.Frame(
+            document,
+            background=COLORS["surface"],
+        )
+        self.protocol_preview_object_signatures.grid(
+            row=16,
+            column=0,
+            sticky="ew",
+            pady=(0, 12),
+        )
+        self.protocol_preview_acknowledgment_title = add_preview_label(
+            17,
+            ("Times New Roman", 11, "bold"),
+            justify="left",
+            anchor="w",
+            grid_pady=(0, 4),
+        )
+        self.protocol_preview_acknowledgments = tk.Text(
+            document,
+            height=1,
+            wrap="word",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Times New Roman", 11),
+            borderwidth=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+            takefocus=False,
+            state="disabled",
+        )
+        self.protocol_preview_acknowledgments.grid(
+            row=18,
+            column=0,
+            sticky="ew",
+        )
+        self.protocol_preview_acknowledgments.configure(
+            tabs=(
+                round(
+                    (
+                        self.protocol_preview_page_width
+                        - 2 * self.protocol_preview_page_margin
+                    )
+                    * 0.52
+                ),
+            ),
+        )
+        document.bind("<Configure>", self._resize_protocol_preview_labels)
+        preview_actions = ttk.Frame(
+            document,
+            style="Surface.TFrame",
+        )
+        preview_actions.grid(row=19, column=0, sticky="ew", pady=(16, 0))
+        self.protocol_preview_back_button = tk.Button(
+            preview_actions,
+            text="Вернуться к шагу 3",
+            command=lambda: self._show_protocol_step(3),
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        )
+        self.protocol_preview_back_button.pack(side="right")
+        self.protocol_preview_export_button = tk.Button(
+            preview_actions,
+            text="Экспортировать",
+            command=self._export_current_protocol,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        )
+        self.protocol_preview_export_button.pack(side="right", padx=(8, 0))
+        self.protocol_preview_confirm_button = tk.Button(
+            preview_actions,
+            text="Подтвердить",
+            command=self._confirm_protocol,
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        )
+        self.protocol_preview_confirm_button.pack(
+            side="right",
+            padx=(8, 0),
+        )
+
+        self.protocol_absent_organizations = set()
+        self._render_protocol_attendance()
+        self._show_protocol_step(1)
+        page.grid_remove()
+        return page
+
+    def _load_protocol_organizations(self):
+        with sqlite3.connect(DB_PATH) as connection:
+            contractors = connection.execute(
+                """
+                SELECT id, inn, organization_name, director_full_name,
+                       director_basis, contract_number, contract_date,
+                       contract_subject, is_our_organization
+                FROM contractors
+                """
+            ).fetchall()
+            responsible_people = connection.execute(
+                """
+                SELECT contractor_id, full_name, authority_document
+                FROM contractor_responsible_persons
+                ORDER BY contractor_id, sort_order, id
+                """
+            ).fetchall()
+            additional_contracts = connection.execute(
+                """
+                SELECT contractor_id, contract_number, contract_date,
+                       contract_subject
+                FROM contractor_contracts
+                ORDER BY contractor_id, sort_order, id
+                """
+            ).fetchall()
+
+        contractors.sort(key=self._contractor_sort_key)
+        people_by_contractor = {}
+        authority_by_contractor = {}
+        for contractor_id, full_name, authority_document in responsible_people:
+            if full_name.strip():
+                people_by_contractor.setdefault(contractor_id, []).append(
+                    full_name.strip()
+                )
+                if authority_document.strip():
+                    authority_by_contractor.setdefault(
+                        contractor_id, {}
+                    )[full_name.strip()] = authority_document.strip()
+        contracts_by_contractor = {}
+        for contractor_id, number, date, subject in additional_contracts:
+            if number or date or subject:
+                contracts_by_contractor.setdefault(contractor_id, []).append(
+                    (number, date, subject)
+                )
+
+        organizations = {}
+        for row in contractors:
+            (
+                contractor_id,
+                inn,
+                name,
+                director_name,
+                director_basis,
+                contract_number,
+                contract_date,
+                contract_subject,
+                is_our_organization,
+            ) = row
+            if not name.strip():
+                continue
+            contracts = []
+            if (
+                not is_our_organization
+                and (contract_number or contract_date or contract_subject)
+            ):
+                contracts.append(
+                    (contract_number, contract_date, contract_subject)
+                )
+            if not is_our_organization:
+                contracts.extend(
+                    contracts_by_contractor.get(contractor_id, [])
+                )
+            people = []
+            if director_name.strip():
+                people.append(director_name.strip())
+                if director_basis.strip():
+                    authority_by_contractor.setdefault(
+                        contractor_id, {}
+                    )[director_name.strip()] = director_basis.strip()
+            people.extend(people_by_contractor.get(contractor_id, []))
+            organizations[name] = {
+                "inn": inn,
+                "people": list(dict.fromkeys(people)),
+                "authority_documents": authority_by_contractor.get(
+                    contractor_id, {}
+                ),
+                "contracts": [
+                    self._format_protocol_contract(*contract)
+                    for contract in dict.fromkeys(contracts)
+                ],
+                "is_our_organization": bool(is_our_organization),
+            }
+        return organizations
+
+    @staticmethod
+    def _format_protocol_contract(number, date, subject):
+        summary = f"№{number}" if number else "№—"
+        if date:
+            summary += f" от {date}"
+        if subject:
+            summary += f" ({subject})"
+        return summary
+
+    def _add_protocol_row(self):
+        row_frame = ttk.Frame(
+            self.protocol_rows_frame,
+            style="Surface.TFrame",
+        )
+        row_frame.grid(
+            row=len(self.protocol_rows),
+            column=0,
+            sticky="ew",
+            pady=(0, 6),
+        )
+        row_data = {
+            "frame": row_frame,
+            "organization_var": tk.StringVar(value=""),
+            "responsible_var": tk.StringVar(value=""),
+            "contract_var": tk.StringVar(value=""),
+            "next_meeting_var": tk.BooleanVar(value=False),
+        }
+
+        cells = []
+        column_weights = (1, 4, 3, 3, 3, 5)
+        for column in range(6):
+            row_frame.columnconfigure(
+                column,
+                weight=column_weights[column],
+                uniform="protocol_columns",
+            )
+            cell = tk.Frame(
+                row_frame,
+                background=COLORS["surface"],
+                highlightbackground=COLORS["border"],
+                highlightthickness=1,
+            )
+            cell.grid(row=0, column=column, sticky="nsew")
+            cells.append(cell)
+
+        row_data["number_label"] = tk.Label(
+            cells[0],
+            text=str(len(self.protocol_rows) + 1),
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 9),
+            anchor="center",
+        )
+        row_data["number_label"].pack(
+            fill="both",
+            expand=True,
+            padx=4,
+            pady=4,
+        )
+
+        content_cell = cells[1]
+        content_entry = tk.Text(
+            content_cell,
+            height=1,
+            width=1,
+            wrap="word",
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            insertbackground=COLORS["text"],
+            selectbackground=COLORS["accent"],
+            selectforeground=COLORS["sidebar"],
+            highlightbackground=COLORS["surface"],
+            highlightcolor=COLORS["accent"],
+            highlightthickness=1,
+            borderwidth=0,
+            padx=8,
+            pady=7,
+            font=("Segoe UI", 9),
+        )
+        content_entry.pack(
+            side="left",
+            fill="both",
+            expand=True,
+            padx=(4, 0),
+            pady=4,
+        )
+        row_data["content_entry"] = content_entry
+        tk.Button(
+            content_cell,
+            text="×",
+            command=lambda current=row_data:
+            self._remove_protocol_row(current),
+            background=COLORS["surface_alt"],
+            foreground="#FCA5A5",
+            activebackground=COLORS["border"],
+            activeforeground="#FECACA",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 10),
+            padx=5,
+            pady=4,
+            cursor="hand2",
+        ).pack(side="right", padx=4, pady=4)
+        self._bind_paste(
+            content_entry,
+            lambda widget: self._schedule_text_resize(widget),
+        )
+        content_entry.bind(
+            "<KeyRelease>",
+            lambda _event, widget=content_entry:
+            self._schedule_text_resize(widget),
+            add="+",
+        )
+        content_entry.bind(
+            "<Configure>",
+            lambda _event, widget=content_entry:
+            self._schedule_text_resize(widget),
+            add="+",
+        )
+
+        organization_combo = ttk.Combobox(
+            cells[2],
+            textvariable=row_data["organization_var"],
+            values=tuple(self.protocol_organizations),
+            style="Dark.TCombobox",
+            width=12,
+        )
+        organization_combo.pack(fill="x", padx=4, pady=4)
+        row_data["organization_combo"] = organization_combo
+        self._bind_protocol_combobox_popup(organization_combo)
+        organization_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _event, current=row_data:
+            self._on_protocol_organization_selected(current),
+        )
+        organization_combo.bind(
+            "<KeyRelease>",
+            lambda _event, current=row_data:
+            self._on_protocol_organization_typed(current),
+        )
+
+        responsible_combo = ttk.Combobox(
+            cells[3],
+            textvariable=row_data["responsible_var"],
+            values=(),
+            state="readonly",
+            style="Dark.TCombobox",
+            width=12,
+        )
+        responsible_combo.pack(fill="x", padx=4, pady=4)
+        row_data["responsible_combo"] = responsible_combo
+        self._bind_protocol_combobox_popup(responsible_combo)
+
+        due_date_field = ttk.Frame(cells[4], style="Surface.TFrame")
+        due_date_field.pack(fill="x", padx=4, pady=(4, 0))
+        due_date_entry = ttk.Entry(due_date_field, style="Dark.TEntry")
+        due_date_entry.pack(side="left", fill="x", expand=True)
+        self._set_protocol_date_placeholder(
+            due_date_entry,
+            "ДД/ММ/ГГГГ",
+        )
+        self._bind_date_picker(due_date_entry)
+        row_data["due_date_entry"] = due_date_entry
+
+        tk.Checkbutton(
+            cells[4],
+            text="Следующее совещание",
+            variable=row_data["next_meeting_var"],
+            command=lambda current=row_data:
+            self._set_protocol_due_date_to_next_meeting(current),
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["surface"],
+            activeforeground=COLORS["text"],
+            selectcolor=COLORS["surface_alt"],
+            font=("Segoe UI", 8),
+            cursor="hand2",
+            wraplength=90,
+            justify="left",
+        ).pack(anchor="w", padx=5, pady=(0, 4))
+        due_date_entry.bind(
+            "<KeyRelease>",
+            lambda _event, current=row_data:
+            current["next_meeting_var"].set(False),
+            add="+",
+        )
+        due_date_entry.bind(
+            "<<DateSelected>>",
+            lambda _event, current=row_data:
+            current["next_meeting_var"].set(False),
+        )
+
+        contract_combo = ttk.Combobox(
+            cells[5],
+            textvariable=row_data["contract_var"],
+            values=(),
+            state="readonly",
+            style="Dark.TCombobox",
+            width=12,
+        )
+        contract_combo.pack(fill="x", padx=4, pady=4)
+        row_data["contract_combo"] = contract_combo
+        self._bind_protocol_combobox_popup(contract_combo)
+
+        self.protocol_rows.append(row_data)
+        self._update_protocol_table_scrollregion()
+        self.after_idle(lambda: self.protocol_canvas.yview_moveto(1.0))
+
+    def _bind_protocol_combobox_popup(self, combobox):
+        for sequence in ("<Button-1>", "<KeyPress-Down>"):
+            combobox.bind(
+                sequence,
+                lambda _event, widget=combobox:
+                self.after_idle(
+                    lambda: self._style_protocol_combobox_popup(widget)
+                ),
+                add="+",
+            )
+
+    def _get_monitor_work_area(self, widget):
+        from ctypes import wintypes
+
+        class MonitorInfo(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        user32 = ctypes.WinDLL("user32.dll", use_last_error=True)
+        monitor_from_window = user32.MonitorFromWindow
+        monitor_from_window.argtypes = [wintypes.HWND, wintypes.DWORD]
+        monitor_from_window.restype = wintypes.HMONITOR
+        monitor = monitor_from_window(
+            wintypes.HWND(widget.winfo_id()),
+            2,
+        )
+        if not monitor:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        monitor_info = MonitorInfo()
+        monitor_info.cbSize = ctypes.sizeof(MonitorInfo)
+        get_monitor_info = user32.GetMonitorInfoW
+        get_monitor_info.argtypes = [
+            wintypes.HMONITOR,
+            ctypes.POINTER(MonitorInfo),
+        ]
+        get_monitor_info.restype = wintypes.BOOL
+        if not get_monitor_info(monitor, ctypes.byref(monitor_info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        work_area = monitor_info.rcWork
+        return (
+            work_area.left,
+            work_area.top,
+            work_area.right,
+            work_area.bottom,
+        )
+
+    def _place_popup_near_widget(
+        self,
+        popup,
+        anchor,
+        x,
+        y,
+        width,
+        height,
+    ):
+        left, top, right, bottom = self._get_monitor_work_area(anchor)
+        width = min(width, right - left)
+        height = min(height, bottom - top)
+        x = min(max(left, x), right - width)
+        y = min(max(top, y), bottom - height)
+
+        if isinstance(popup, tk.Misc):
+            window_handle = popup.winfo_id()
+        else:
+            window_handle_text = str(self.tk.call("winfo", "id", popup))
+            window_handle = (
+                int(window_handle_text, 16)
+                if window_handle_text.lower().startswith("0x")
+                else int(window_handle_text)
+            )
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32.dll", use_last_error=True)
+        get_parent = user32.GetParent
+        get_parent.argtypes = [wintypes.HWND]
+        get_parent.restype = wintypes.HWND
+        toplevel_handle = get_parent(wintypes.HWND(window_handle))
+        if toplevel_handle:
+            window_handle = int(toplevel_handle)
+        set_window_pos = user32.SetWindowPos
+        set_window_pos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        set_window_pos.restype = wintypes.BOOL
+        if not set_window_pos(
+            wintypes.HWND(window_handle),
+            None,
+            x,
+            y,
+            width,
+            height,
+            0x0004 | 0x0010,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _style_protocol_combobox_popup(self, combobox):
+        if not combobox.winfo_exists():
+            return
+        try:
+            popup = str(
+                self.tk.call(
+                    "ttk::combobox::PopdownWindow",
+                    str(combobox),
+                )
+            )
+        except tk.TclError:
+            return
+
+        values = tuple(combobox.cget("values"))
+        popup_width = combobox.winfo_width()
+        if values:
+            dropdown_font = tkfont.Font(self, font=("Segoe UI", 9))
+            popup_width = max(
+                popup_width,
+                max(dropdown_font.measure(str(value)) for value in values) + 40,
+            )
+        popup_height = int(self.tk.call("winfo", "height", popup))
+        if popup_height < 1:
+            popup_height = int(self.tk.call("winfo", "reqheight", popup))
+        popup_x = combobox.winfo_rootx()
+        popup_y = int(self.tk.call("winfo", "rooty", popup))
+        work_area = self._get_monitor_work_area(combobox)
+        monitor_left, monitor_right, monitor_bottom = (
+            work_area[0],
+            work_area[2],
+            work_area[3],
+        )
+        popup_width = min(popup_width, monitor_right - monitor_left)
+        if popup_y + popup_height > monitor_bottom:
+            popup_y = combobox.winfo_rooty() - popup_height
+        self.tk.call("wm", "geometry", popup, f"{popup_width}x{popup_height}")
+        self._place_popup_near_widget(
+            popup,
+            combobox,
+            popup_x,
+            popup_y,
+            popup_width,
+            popup_height,
+        )
+
+        pending = [popup]
+        while pending:
+            widget_path = pending.pop()
+            widget_class = self.tk.call("winfo", "class", widget_path)
+            if widget_class == "Listbox":
+                self.tk.call(
+                    widget_path,
+                    "configure",
+                    "-background", COLORS["surface_alt"],
+                    "-foreground", COLORS["text"],
+                    "-selectbackground", COLORS["accent"],
+                    "-selectforeground", "#0B1220",
+                    "-font", ("Segoe UI", 9),
+                    "-highlightbackground", COLORS["border"],
+                    "-highlightcolor", COLORS["accent"],
+                    "-borderwidth", 0,
+                )
+            elif widget_class == "TScrollbar":
+                self.tk.call(
+                    widget_path,
+                    "configure",
+                    "-style",
+                    "FieldNote.Vertical.TScrollbar",
+                )
+            elif widget_class == "Scrollbar":
+                self.tk.call(
+                    widget_path,
+                    "configure",
+                    "-background", COLORS["surface_alt"],
+                    "-activebackground", COLORS["accent"],
+                    "-troughcolor", COLORS["window"],
+                    "-highlightbackground", COLORS["border"],
+                    "-highlightcolor", COLORS["accent"],
+                    "-highlightthickness", 0,
+                    "-borderwidth", 0,
+                    "-relief", "flat",
+                    "-width", 12,
+                )
+            pending.extend(
+                self.tk.splitlist(
+                    self.tk.call("winfo", "children", widget_path)
+                )
+            )
+
+    def _on_protocol_organization_selected(self, row_data):
+        row_data["organization_combo"].configure(
+            values=tuple(self.protocol_organizations)
+        )
+        self._protocol_organization_changed(row_data)
+
+    def _on_protocol_organization_typed(self, row_data):
+        query = row_data["organization_var"].get().strip().casefold()
+        names = tuple(self.protocol_organizations)
+        matches = (
+            tuple(name for name in names if query in name.casefold())
+            if query
+            else names
+        )
+        row_data["organization_combo"].configure(values=matches)
+        self._protocol_organization_changed(row_data)
+
+    def _protocol_organization_changed(self, row_data, preserve_selection=False):
+        organization_name = row_data["organization_var"].get()
+        organization = self.protocol_organizations.get(organization_name)
+        previous_person = row_data["responsible_var"].get()
+        previous_contract = row_data["contract_var"].get()
+        if not organization:
+            row_data["responsible_var"].set("")
+            row_data["responsible_combo"].configure(values=())
+            row_data["contract_var"].set("")
+            row_data["contract_combo"].configure(
+                values=(),
+                state="readonly",
+            )
+            if not row_data["contract_combo"].winfo_manager():
+                row_data["contract_combo"].pack(
+                    fill="x",
+                    padx=4,
+                    pady=4,
+                )
+            return
+
+        people = organization["people"]
+        row_data["responsible_combo"].configure(values=people)
+        row_data["responsible_var"].set(
+            previous_person
+            if preserve_selection and previous_person in people
+            else ""
+        )
+
+        contracts = organization["contracts"]
+        row_data["contract_combo"].configure(
+            state="disabled" if organization["is_our_organization"] else "readonly",
+        )
+        row_data["contract_combo"].configure(values=contracts)
+        if organization["is_our_organization"]:
+            row_data["contract_var"].set("")
+            row_data["contract_combo"].pack_forget()
+        else:
+            if not row_data["contract_combo"].winfo_manager():
+                row_data["contract_combo"].pack(
+                    fill="x",
+                    padx=4,
+                    pady=4,
+                )
+        if not organization["is_our_organization"] and len(contracts) == 1:
+            row_data["contract_var"].set(contracts[0])
+        elif preserve_selection and previous_contract in contracts:
+            row_data["contract_var"].set(previous_contract)
+        else:
+            row_data["contract_var"].set("")
+
+    def _refresh_protocol_organizations(self):
+        self.protocol_organizations = self._load_protocol_organizations()
+        names = tuple(self.protocol_organizations)
+        for row_data in self.protocol_rows:
+            row_data["organization_combo"].configure(values=names)
+            if row_data["organization_var"].get() not in names:
+                row_data["organization_var"].set("")
+            self._protocol_organization_changed(
+                row_data,
+                preserve_selection=True,
+            )
+        self._render_protocol_attendance()
+
+    def _set_protocol_due_date_to_next_meeting(self, row_data):
+        if not row_data["next_meeting_var"].get():
+            return
+        next_meeting_date = self._get_protocol_date_value(
+            self.next_meeting_date_entry
+        )
+        if not next_meeting_date:
+            row_data["next_meeting_var"].set(False)
+            messagebox.showwarning(
+                "Дата следующего совещания",
+                "Укажите корректную дату следующего совещания на первом шаге.",
+                parent=self,
+            )
+            return
+        due_date_entry = row_data["due_date_entry"]
+        due_date_entry.delete(0, tk.END)
+        due_date_entry.insert(0, next_meeting_date)
+        due_date_entry.configure(foreground=COLORS["text"])
+
+    def _validate_protocol_step_two(self):
+        incomplete_rows = []
+        first_invalid_widget = None
+        has_task = False
+
+        for row_number, row_data in enumerate(self.protocol_rows, start=1):
+            content = self._get_widget_value(
+                row_data["content_entry"]
+            ).strip()
+            organization_name = row_data["organization_var"].get().strip()
+            responsible_person = row_data["responsible_var"].get().strip()
+            due_date_raw = row_data["due_date_entry"].get().strip()
+            if due_date_raw == getattr(
+                row_data["due_date_entry"],
+                "_protocol_placeholder",
+                None,
+            ):
+                due_date_raw = ""
+            due_date = self._get_protocol_date_value(
+                row_data["due_date_entry"]
+            )
+            contract = row_data["contract_var"].get().strip()
+            if not any(
+                (content, organization_name, responsible_person, due_date_raw, contract)
+            ):
+                continue
+
+            has_task = True
+            organization = self.protocol_organizations.get(organization_name)
+            missing_fields = []
+            invalid_widget = None
+            if not content:
+                missing_fields.append("содержание поручения")
+                invalid_widget = invalid_widget or row_data["content_entry"]
+            if not organization:
+                missing_fields.append("организация из справочника")
+                invalid_widget = invalid_widget or row_data["organization_combo"]
+            if not responsible_person:
+                missing_fields.append("ответственное лицо")
+                invalid_widget = invalid_widget or row_data["responsible_combo"]
+            if not due_date:
+                missing_fields.append("корректный срок выполнения")
+                invalid_widget = invalid_widget or row_data["due_date_entry"]
+            if organization and not organization["is_our_organization"] and not contract:
+                missing_fields.append("договор подряда")
+                invalid_widget = invalid_widget or row_data["contract_combo"]
+
+            if missing_fields:
+                incomplete_rows.append(
+                    f"Строка {row_number}: {', '.join(missing_fields)}."
+                )
+                if first_invalid_widget is None:
+                    first_invalid_widget = invalid_widget
+
+        if not has_task:
+            messagebox.showwarning(
+                "Не заполнены поручения",
+                "Добавьте и заполните хотя бы одно поручение перед переходом "
+                "к следующему шагу.",
+                parent=self,
+            )
+            if self.protocol_rows:
+                self.protocol_rows[0]["content_entry"].focus_set()
+            return
+
+        if incomplete_rows:
+            messagebox.showwarning(
+                "Заполните поручения",
+                "Перед переходом заполните все поля в поручениях:\n"
+                + "\n".join(incomplete_rows),
+                parent=self,
+            )
+            if first_invalid_widget is not None:
+                first_invalid_widget.focus_set()
+            return
+
+        self._show_protocol_step(3)
+
+    @staticmethod
+    def _get_protocol_date_value(entry):
+        value = entry.get().strip()
+        if value == getattr(entry, "_protocol_placeholder", None):
+            return ""
+        if not FieldNoteApp._validate_contract_date(value):
+            return ""
+        date_format = "%d/%m/%Y" if "/" in value else "%d.%m.%Y"
+        return datetime.strptime(value, date_format).strftime("%d/%m/%Y")
+
+    def _remove_protocol_row(self, row_data):
+        row_data["frame"].destroy()
+        self.protocol_rows.remove(row_data)
+        for row_index, current in enumerate(self.protocol_rows):
+            current["frame"].grid_configure(row=row_index)
+            current["number_label"].configure(text=str(row_index + 1))
+        self._update_protocol_table_scrollregion()
+
+    def _resize_protocol_table(self, event):
+        self.protocol_canvas.itemconfigure(
+            self.protocol_rows_window,
+            width=event.width,
+        )
+        self._update_protocol_table_scrollregion()
+
+    def _update_protocol_table_scrollregion(self):
+        self.protocol_canvas.configure(
+            scrollregion=self.protocol_canvas.bbox("all")
+        )
+        self.after_idle(
+            lambda: self.after_idle(self._sync_protocol_table_scrollbar)
+        )
+
+    def _sync_protocol_table_scrollbar(self):
+        bounds = self.protocol_canvas.bbox("all")
+        canvas_height = self.protocol_canvas.winfo_height()
+        needs_scrollbar = bounds is not None and bounds[3] > canvas_height + 1
+        scrollbar_visible = bool(self.protocol_scrollbar.winfo_manager())
+        if needs_scrollbar != scrollbar_visible:
+            if needs_scrollbar:
+                self.protocol_scrollbar.grid(row=0, column=1, sticky="ns")
+                self.protocol_table_header.grid_configure(padx=(0, 12))
+            else:
+                self.protocol_scrollbar.grid_remove()
+                self.protocol_table_header.grid_configure(padx=0)
+                self.protocol_canvas.yview_moveto(0)
+            self.after_idle(self._align_protocol_table_columns)
+        else:
+            if not needs_scrollbar:
+                self.protocol_canvas.yview_moveto(0)
+            self._align_protocol_table_columns()
+
+    def _align_protocol_table_columns(self):
+        if not hasattr(self, "protocol_table_header"):
+            return
+        if self.protocol_rows:
+            widths = [
+                self.protocol_rows[0]["frame"].grid_bbox(column, 0)[2]
+                for column in range(6)
+            ]
+        else:
+            total_width = self.protocol_canvas.winfo_width()
+            base_width, remainder = divmod(total_width, 6)
+            widths = [
+                base_width + (1 if column < remainder else 0)
+                for column in range(6)
+            ]
+        for column in range(6):
+            column_width = widths[column]
+            self.protocol_table_header.grid_columnconfigure(
+                column,
+                minsize=column_width,
+                weight=0,
+            )
+            self.protocol_table_header_labels[column].configure(
+                wraplength=max(64, column_width - 24)
+            )
+
+    def _set_protocol_date_placeholder(self, entry, placeholder):
+        entry.insert(0, placeholder)
+        entry.configure(foreground=COLORS["muted"])
+        entry._protocol_placeholder = placeholder
+        entry.bind(
+            "<FocusIn>",
+            lambda _event, widget=entry: self._clear_protocol_date_placeholder(
+                widget
+            ),
+        )
+        entry.bind(
+            "<FocusOut>",
+            lambda _event, widget=entry: self._restore_protocol_date_placeholder(
+                widget
+            ),
+        )
+
+    @staticmethod
+    def _clear_protocol_date_placeholder(entry):
+        if entry.get() == entry._protocol_placeholder:
+            entry.delete(0, tk.END)
+            entry.configure(foreground=COLORS["text"])
+
+    @staticmethod
+    def _restore_protocol_date_placeholder(entry):
+        if not entry.get():
+            entry.insert(0, entry._protocol_placeholder)
+            entry.configure(foreground=COLORS["muted"])
+
+    def _set_protocol_organization_absent(self, organization_name, is_absent):
+        if is_absent:
+            self.protocol_absent_organizations.add(organization_name)
+        else:
+            self.protocol_absent_organizations.discard(organization_name)
+        self._render_protocol_attendance()
+
+    def _render_protocol_attendance(self):
+        organization_names = tuple(self.protocol_organizations)
+        self.protocol_absent_organizations.intersection_update(
+            organization_names
+        )
+        for rows_frame in (
+            self.protocol_present_rows,
+            self.protocol_absent_rows,
+        ):
+            for widget in rows_frame.winfo_children():
+                widget.destroy()
+
+        if not organization_names:
+            ttk.Label(
+                self.protocol_present_rows,
+                text="Добавьте организации в справочник подрядчиков.",
+                style="EmptyText.TLabel",
+                wraplength=420,
+                justify="left",
+            ).grid(row=0, column=0, sticky="w", padx=12, pady=12)
+            return
+
+        present_names = [
+            name
+            for name in organization_names
+            if name not in self.protocol_absent_organizations
+        ]
+        absent_names = [
+            name
+            for name in organization_names
+            if name in self.protocol_absent_organizations
+        ]
+        for rows_frame, names, is_absent in (
+            (self.protocol_present_rows, present_names, True),
+            (self.protocol_absent_rows, absent_names, False),
+        ):
+            if not names:
+                ttk.Label(
+                    rows_frame,
+                    text="Нет организаций",
+                    style="EmptyText.TLabel",
+                ).grid(row=0, column=0, sticky="w", padx=12, pady=12)
+                continue
+            for row, name in enumerate(names):
+                selected = tk.BooleanVar(value=not is_absent)
+                tk.Checkbutton(
+                    rows_frame,
+                    text=name,
+                    variable=selected,
+                    command=lambda current=name, value=selected:
+                    self._set_protocol_organization_absent(
+                        current,
+                        value.get(),
+                    ),
+                    background=COLORS["surface"],
+                    foreground=COLORS["text"],
+                    activebackground=COLORS["surface"],
+                    activeforeground=COLORS["text"],
+                    selectcolor=COLORS["surface_alt"],
+                    font=("Segoe UI", 9),
+                    cursor="hand2",
+                    anchor="w",
+                    justify="left",
+                    wraplength=430,
+                ).grid(
+                    row=row,
+                    column=0,
+                    sticky="ew",
+                    padx=8,
+                    pady=3,
+                )
+            rows_frame.columnconfigure(0, weight=1)
+
+    def _set_protocol_date_today(self):
+        if not self.protocol_today_var.get():
+            return
+        self._clear_protocol_date_placeholder(self.protocol_date_entry)
+        self.protocol_date_entry.delete(0, tk.END)
+        self.protocol_date_entry.insert(
+            0,
+            datetime.now().strftime("%d/%m/%Y"),
+        )
+        self.protocol_date_entry.configure(foreground=COLORS["text"])
+
+    def _show_protocol_step(self, step_number):
+        if step_number == 1:
+            self.protocol_step_two.grid_remove()
+            self.protocol_step_three.grid_remove()
+            self.protocol_step_preview.grid_remove()
+            self.protocol_step_one.grid()
+            self.protocol_step_one.tkraise()
+            self.protocol_step_header.configure(
+                text="Шаг 1 из 3 · Общие данные протокола"
+            )
+        elif step_number == 2:
+            self.protocol_step_one.grid_remove()
+            self.protocol_step_three.grid_remove()
+            self.protocol_step_preview.grid_remove()
+            self.protocol_step_two.grid()
+            self.protocol_step_two.tkraise()
+            self.protocol_step_header.configure(
+                text="Шаг 2 из 3 · Поручения текущего протокола"
+            )
+        elif step_number == 3:
+            self.protocol_step_one.grid_remove()
+            self.protocol_step_two.grid_remove()
+            self.protocol_step_preview.grid_remove()
+            self.protocol_step_three.grid()
+            self.protocol_step_three.tkraise()
+            self.protocol_step_header.configure(
+                text="Шаг 3 из 3 · Отсутствующие на совещании организации"
+            )
+        else:
+            raise ValueError(f"Неизвестный шаг создания протокола: {step_number}")
+
+    def _show_protocol_preview(self):
+        self._flush_pending_field_saves()
+        protocol_date = self._get_protocol_date_value(
+            self.protocol_date_entry
+        ).replace("/", ".")
+        organization_name = self._get_widget_value(
+            self.org_name_entry
+        ).strip()
+        short_name = self._get_widget_value(
+            self.org_short_name_entry
+        ).strip()
+        address = self._get_widget_value(
+            self.org_address_entry
+        ).strip()
+        requisites = []
+        for label, entry in (
+            ("ОГРН", self.org_ogrn_entry),
+            ("ИНН", self.org_inn_entry),
+            ("КПП", self.org_kpp_entry),
+        ):
+            value = self._get_widget_value(entry).strip()
+            if value:
+                requisites.append(f"{label} {value}")
+
+        object_name = self._get_widget_value(
+            self.object_name_entry
+        ).strip()
+        city = self._get_widget_value(
+            self.protocol_city_entry
+        ).strip()
+        meeting_text = "производственного совещания на объекте:"
+        if object_name:
+            meeting_text += f" «{object_name}»"
+        tasks = self._get_protocol_preview_tasks()
+        with sqlite3.connect(DB_PATH) as connection:
+            object_signatories = connection.execute(
+                """
+                SELECT full_name
+                FROM responsible_persons
+                WHERE TRIM(full_name) != ''
+                ORDER BY sort_order, id
+                """
+            ).fetchall()
+        absent_organizations = sorted(
+            self.protocol_absent_organizations,
+            key=lambda name: self._contractor_sort_key((0, "", name)),
+        )
+        snapshot = {
+            "protocol_number": self.protocol_number_entry.get().strip(),
+            "protocol_date": protocol_date,
+            "next_meeting_date": self._get_protocol_date_value(
+                self.next_meeting_date_entry
+            ).replace("/", "."),
+            "meeting_time": (
+                f"{self.meeting_hour_var.get()}:{self.meeting_minute_var.get()}"
+            ),
+            "organization_name": organization_name,
+            "short_name": short_name,
+            "address": address,
+            "requisites": requisites,
+            "city": city,
+            "meeting_text": meeting_text,
+            "responsible_people": self._load_protocol_preview_responsible_people(),
+            "resolution_title": (
+                f"{protocol_date}г. ПОСТАНОВИЛИ:"
+                if protocol_date
+                else "ПОСТАНОВИЛИ:"
+            ),
+            "tasks": tasks,
+            "absent_organizations": absent_organizations,
+            "contract_text": self._load_setting(
+                "protocol_contract_text"
+            ).strip(),
+            "object_signatories": [
+                full_name.strip() for (full_name,) in object_signatories
+            ],
+        }
+        snapshot["acknowledgments"] = self._get_protocol_acknowledgments(
+            tasks,
+            absent_organizations,
+        )
+        self.protocol_current_snapshot = snapshot
+        self.protocol_current_id = None
+        self._render_protocol_snapshot(snapshot)
+        self._show_protocol_preview_page(is_saved=False)
+
+    def _render_protocol_snapshot(self, snapshot):
+        protocol_date = snapshot.get("protocol_date", "")
+        number = snapshot.get("protocol_number", "")
+        self.protocol_preview_organization_name.configure(
+            text=snapshot.get("organization_name", "")
+        )
+        short_name = snapshot.get("short_name", "")
+        self.protocol_preview_short_name.configure(
+            text=f"({short_name})" if short_name else ""
+        )
+        address = snapshot.get("address", "")
+        self.protocol_preview_address.configure(
+            text=f"Юридический адрес: {address}" if address else ""
+        )
+        self.protocol_preview_requisites.configure(
+            text=", ".join(snapshot.get("requisites", []))
+        )
+        self.protocol_preview_title.configure(text="ПРОТОКОЛ")
+        self.protocol_preview_date.configure(text=f"Дата:  {protocol_date}")
+        self.protocol_preview_number.configure(
+            text=f"№  {number}" if number else "№"
+        )
+        city = snapshot.get("city", "")
+        self.protocol_preview_city.configure(
+            text=f"г. {city}" if city else ""
+        )
+        self.protocol_preview_meeting_text.configure(
+            text=snapshot.get("meeting_text", "")
+        )
+        self.protocol_preview_responsible_people.configure(
+            text=snapshot.get("responsible_people", "")
+        )
+        self.protocol_preview_resolution_title.configure(
+            text=snapshot.get("resolution_title", "ПОСТАНОВИЛИ:")
+        )
+        tasks = snapshot.get("tasks", [])
+        self._render_protocol_preview_task_table(tasks)
+        self._render_protocol_preview_footer(snapshot)
+
+    def _show_protocol_preview_page(self, is_saved):
+        if is_saved:
+            self.protocol_preview_back_button.configure(
+                text="Вернуться в базу протоколов",
+                command=lambda: self._show_page("protocol_database"),
+            )
+            self.protocol_preview_confirm_button.pack_forget()
+        else:
+            self.protocol_preview_back_button.configure(
+                text="Вернуться к шагу 3",
+                command=lambda: self._show_protocol_step(3),
+            )
+            self.protocol_preview_confirm_button.pack(
+                side="right",
+                padx=(8, 0),
+            )
+
+        self.protocol_step_one.grid_remove()
+        self.protocol_step_two.grid_remove()
+        self.protocol_step_three.grid_remove()
+        self.protocol_step_preview.grid()
+        self.protocol_step_preview.tkraise()
+        self.protocol_step_header.configure(
+            text="Сформированный протокол"
+        )
+        self.protocol_preview_canvas.yview_moveto(0)
+        self.after_idle(self._refresh_protocol_preview_layout)
+
+    def _resize_protocol_preview_canvas(self, event):
+        page_width = min(event.width, self.protocol_preview_page_width)
+        self.protocol_preview_canvas.coords(
+            self.protocol_preview_window,
+            max(0, (event.width - page_width) // 2),
+            0,
+        )
+        self.protocol_preview_canvas.itemconfigure(
+            self.protocol_preview_window,
+            width=page_width,
+        )
+
+    def _refresh_protocol_preview_layout(self):
+        canvas = self.protocol_preview_canvas
+        canvas.update_idletasks()
+        canvas_width = canvas.winfo_width()
+        if canvas_width > 1:
+            page_width = min(canvas_width, self.protocol_preview_page_width)
+            canvas.coords(
+                self.protocol_preview_window,
+                max(0, (canvas_width - page_width) // 2),
+                0,
+            )
+            canvas.itemconfigure(
+                self.protocol_preview_window,
+                width=page_width,
+            )
+        self.protocol_preview_document.update_idletasks()
+        self._fit_protocol_preview_acknowledgments()
+        self.protocol_preview_document.update_idletasks()
+        scrollregion = canvas.bbox("all")
+        if scrollregion is not None:
+            canvas.configure(scrollregion=scrollregion)
+
+    def _confirm_protocol(self):
+        snapshot = self.protocol_current_snapshot
+        if not snapshot:
+            messagebox.showerror(
+                "Не удалось сохранить протокол",
+                "Сначала сформируйте протокол.",
+                parent=self,
+            )
+            return
+        try:
+            self._store_protocol_snapshot(snapshot)
+        except (sqlite3.Error, TypeError, ValueError) as error:
+            messagebox.showerror(
+                "Не удалось сохранить протокол",
+                str(error),
+                parent=self,
+            )
+            return
+
+        self._clear_protocol_form()
+        self.protocol_current_snapshot = None
+        self.protocol_current_id = None
+        self._show_page("protocol_database")
+
+    @staticmethod
+    def _store_protocol_snapshot(snapshot):
+        snapshot_json = json.dumps(snapshot, ensure_ascii=False)
+        with sqlite3.connect(DB_PATH) as connection:
+            connection.execute(
+                """
+                INSERT INTO protocols (
+                    protocol_number, protocol_date, snapshot_json, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    snapshot.get("protocol_number", ""),
+                    snapshot.get("protocol_date", ""),
+                    snapshot_json,
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                ),
+            )
+
+    def _clear_protocol_form(self):
+        self.protocol_number_entry.delete(0, tk.END)
+        for entry in (
+            self.protocol_date_entry,
+            self.next_meeting_date_entry,
+        ):
+            entry.delete(0, tk.END)
+            entry.configure(foreground=COLORS["text"])
+            self._restore_protocol_date_placeholder(entry)
+        self.protocol_today_var.set(False)
+        self.meeting_hour_var.set("09")
+        self.meeting_minute_var.set("00")
+        for row_data in self.protocol_rows:
+            row_data["frame"].destroy()
+        self.protocol_rows.clear()
+        self._add_protocol_row()
+        self.protocol_canvas.yview_moveto(0)
+        self.protocol_absent_organizations.clear()
+        self._render_protocol_attendance()
+        self._show_protocol_step(1)
+
+    def _get_protocol_acknowledgments(self, tasks, absent_organizations):
+        absent = set(absent_organizations)
+        people_by_organization = {}
+        for task in tasks:
+            organization = task.get("organization", "").strip()
+            if not organization or organization in absent:
+                continue
+            name = task.get("responsible_person", "").strip()
+            authority = self._format_protocol_authority(
+                task.get("authority_document", "")
+            )
+            signatory = self._format_protocol_initials(name) if name else ""
+            if signatory and authority:
+                signatory += f" ({authority})"
+            people = people_by_organization.setdefault(organization, [])
+            if signatory not in people:
+                people.append(signatory)
+        return [
+            {
+                "organization": organization,
+                "signatories": people_by_organization[organization] or [""],
+            }
+            for organization in sorted(
+                people_by_organization,
+                key=lambda name: self._contractor_sort_key((0, "", name)),
+            )
+        ]
+
+    def _load_protocol_preview_responsible_people(self):
+        with sqlite3.connect(DB_PATH) as connection:
+            people = connection.execute(
+                """
+                SELECT position, organization, full_name
+                FROM responsible_persons
+                ORDER BY sort_order, id
+                """
+            ).fetchall()
+        lines = []
+        for person in people:
+            details = [value.strip() for value in person if value.strip()]
+            if details:
+                lines.append(f"- {' '.join(details)}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_protocol_initials(full_name):
+        parts = full_name.split()
+        if len(parts) < 2:
+            return full_name
+        initials = "".join(f"{part[0].upper()}." for part in parts[1:] if part)
+        return f"{parts[0]} {initials}".strip()
+
+    @staticmethod
+    def _format_protocol_authority(authority):
+        authority = authority.strip()
+        if not authority:
+            return ""
+        if authority.casefold() == "устав":
+            authority = "Устава"
+        else:
+            authority = re.sub(
+                r"^Доверенность(?=\s|№|$)",
+                "Доверенности",
+                authority,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        return f"Действующий на основании {authority}"
+
+    def _render_protocol_preview_footer(self, snapshot):
+        self.protocol_preview_permanent_note.configure(
+            text=(
+                "Задачи со сроком исполнения «Постоянно» указаны "
+                "в приложении к настоящему протоколу."
+            )
+        )
+        absent_organizations = snapshot.get("absent_organizations", [])
+        if absent_organizations:
+            protocol_date = snapshot.get("protocol_date", "")
+            meeting_date = f"{protocol_date}г. " if protocol_date else ""
+            absence_lines = [
+                (
+                    f"На совещании {meeting_date}отсутствовали "
+                    "уполномоченные представители следующих "
+                    "субподрядных организаций:"
+                )
+            ]
+            absence_lines.extend(
+                f"- {name};" for name in absent_organizations
+            )
+            self.protocol_preview_absence_text.configure(
+                text="\n".join(absence_lines)
+            )
+            self.protocol_preview_contract_text.configure(
+                text=snapshot.get("contract_text", "")
+            )
+        else:
+            self.protocol_preview_absence_text.configure(text="")
+            self.protocol_preview_contract_text.configure(text="")
+
+        for widget in self.protocol_preview_object_signatures.winfo_children():
+            widget.destroy()
+        for row, full_name in enumerate(
+            snapshot.get("object_signatories", [])
+        ):
+            tk.Label(
+                self.protocol_preview_object_signatures,
+                text="____________________",
+                background=COLORS["surface"],
+                foreground=COLORS["text"],
+                font=("Times New Roman", 11),
+                anchor="w",
+            ).grid(row=row, column=0, sticky="w", padx=(0, 4), pady=4)
+            tk.Label(
+                self.protocol_preview_object_signatures,
+                text=full_name,
+                background=COLORS["surface"],
+                foreground=COLORS["text"],
+                font=("Times New Roman", 11),
+                anchor="w",
+            ).grid(row=row, column=1, sticky="w", pady=4)
+
+        self.protocol_preview_acknowledgment_title.configure(
+            text="ОЗНАКОМЛЕН:"
+        )
+        acknowledgment_lines = []
+        for acknowledgment in snapshot.get("acknowledgments", []):
+            signatories = [
+                value
+                for value in acknowledgment.get("signatories", [])
+                if value
+            ]
+            acknowledgment_lines.append(
+                f"{acknowledgment['organization']}\t"
+                "____________________________/ "
+                f"{'; '.join(signatories)}/"
+            )
+        acknowledgment_text = self.protocol_preview_acknowledgments
+        acknowledgment_text.configure(state="normal")
+        acknowledgment_text.delete("1.0", tk.END)
+        if acknowledgment_lines:
+            acknowledgment_text.insert(
+                "1.0",
+                "\n".join(acknowledgment_lines),
+            )
+        acknowledgment_text.configure(
+            height=max(1, len(acknowledgment_lines)),
+            state="disabled",
+        )
+        self.after_idle(self._fit_protocol_preview_acknowledgments)
+
+    def _get_protocol_preview_tasks(self):
+        tasks = []
+        for index, row_data in enumerate(self.protocol_rows):
+            content = self._get_widget_value(
+                row_data["content_entry"]
+            ).strip()
+            organization_name = row_data["organization_var"].get().strip()
+            responsible_person = row_data["responsible_var"].get().strip()
+            contract = row_data["contract_var"].get().strip()
+            due_date = self._get_protocol_date_value(
+                row_data["due_date_entry"]
+            ).replace("/", ".")
+            if not any(
+                (content, organization_name, responsible_person, contract, due_date)
+            ):
+                continue
+            organization = self.protocol_organizations.get(
+                organization_name,
+                {},
+            )
+            tasks.append(
+                {
+                    "index": index,
+                    "content": content,
+                    "organization": organization_name,
+                    "organization_inn": organization.get("inn", ""),
+                    "responsible_person": responsible_person,
+                    "authority_document": organization.get(
+                        "authority_documents", {}
+                    ).get(responsible_person, ""),
+                    "contract": contract,
+                    "due_date": due_date,
+                }
+            )
+        tasks.sort(
+            key=lambda task: self._contractor_sort_key(
+                (task["index"], "", task["organization"])
+            )
+        )
+        return tasks
+
+    def _render_protocol_preview_task_table(self, tasks):
+        for widget in self.protocol_preview_table.winfo_children():
+            widget.destroy()
+        self.protocol_preview_table_labels.clear()
+
+        headers = (
+            "№ п/п",
+            "Содержание поручения",
+            "Ответственный исполнитель (Ф.И.О.) / организация",
+            "Срок выполнения",
+        )
+        for column, title in enumerate(headers):
+            self._add_protocol_preview_table_cell(
+                0,
+                column,
+                title,
+                is_header=True,
+            )
+
+        for index, task in enumerate(tasks, start=1):
+            responsibility_details = [
+                task["organization"],
+                task["responsible_person"],
+                f"ИНН {task['organization_inn']}"
+                if task["organization_inn"]
+                else "",
+                task["contract"],
+            ]
+            self._add_protocol_preview_table_cell(
+                index,
+                0,
+                str(index),
+            )
+            self._add_protocol_preview_table_cell(
+                index,
+                1,
+                task["content"],
+                justify="left",
+                anchor="w",
+            )
+            self._add_protocol_preview_table_cell(
+                index,
+                2,
+                "\n".join(
+                    detail
+                    for detail in responsibility_details
+                    if detail
+                ),
+            )
+            self._add_protocol_preview_table_cell(
+                index,
+                3,
+                task["due_date"],
+            )
+
+    def _add_protocol_preview_table_cell(
+        self,
+        row,
+        column,
+        text,
+        is_header=False,
+        justify="center",
+        anchor="center",
+    ):
+        cell = tk.Frame(
+            self.protocol_preview_table,
+            background=(
+                COLORS["surface_alt"] if is_header else COLORS["surface"]
+            ),
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        cell.grid(row=row, column=column, sticky="nsew")
+        label = tk.Label(
+            cell,
+            text=text,
+            background=(
+                COLORS["surface_alt"] if is_header else COLORS["surface"]
+            ),
+            foreground=COLORS["text"],
+            font=(
+                ("Times New Roman", 11, "bold")
+                if is_header
+                else ("Times New Roman", 11)
+            ),
+            justify=justify,
+            anchor=anchor,
+            wraplength=250,
+            padx=8,
+            pady=8,
+        )
+        label.pack(fill="both", expand=True)
+        self.protocol_preview_table_labels.append((label, column))
+
+    def _resize_protocol_preview_labels(self, event):
+        content_width = max(
+            1,
+            event.width - 2 * self.protocol_preview_page_margin,
+        )
+        for label in self.protocol_preview_labels:
+            label.configure(wraplength=max(80, content_width - 24))
+        column_weights = (1, 5, 5, 2)
+        total_weight = sum(column_weights)
+        for label, column in self.protocol_preview_table_labels:
+            column_width = (
+                content_width * column_weights[column] // total_weight
+            )
+            label.configure(wraplength=max(24, column_width - 20))
+        if hasattr(self, "protocol_preview_acknowledgments"):
+            self.protocol_preview_acknowledgments.configure(
+                tabs=(max(120, int(content_width * 0.52)),)
+            )
+            self.after_idle(self._fit_protocol_preview_acknowledgments)
+
+    def _fit_protocol_preview_acknowledgments(self):
+        text_widget = self.protocol_preview_acknowledgments
+        text_widget.update_idletasks()
+        display_lines = text_widget.count(
+            "1.0",
+            "end-1c",
+            "displaylines",
+        )
+        height = display_lines[0] if display_lines else 1
+        text_widget.configure(height=max(1, height))
 
     def _build_settings_page(self, parent):
         self.settings_view = ttk.Frame(parent, style="App.TFrame")
@@ -732,31 +3687,120 @@ class FieldNoteApp(tk.Tk):
             return ""
         return _unprotect_api_key(encrypted_value).decode("utf-8")
 
+    def _refresh_protocol_database(self):
+        for widget in self.protocol_database_rows.winfo_children():
+            widget.destroy()
+        with sqlite3.connect(DB_PATH) as connection:
+            protocols = connection.execute(
+                """
+                SELECT id, protocol_number, protocol_date
+                FROM protocols
+                ORDER BY id DESC
+                """
+            ).fetchall()
+
+        if not protocols:
+            ttk.Label(
+                self.protocol_database_rows,
+                text="Подтверждённые протоколы появятся здесь.",
+                style="EmptyText.TLabel",
+            ).grid(row=0, column=0, sticky="w", pady=8)
+            return
+
+        for row, (protocol_id, number, date) in enumerate(protocols):
+            number_text = number.strip() or "—"
+            date_text = date.strip() or "—"
+            button = tk.Button(
+                self.protocol_database_rows,
+                text=f"Протокол №{number_text} от {date_text}",
+                command=lambda current_id=protocol_id:
+                self._open_saved_protocol(current_id),
+                background=COLORS["surface_alt"],
+                foreground=COLORS["text"],
+                activebackground=COLORS["border"],
+                activeforeground=COLORS["text"],
+                anchor="w",
+                borderwidth=0,
+                relief="flat",
+                font=("Segoe UI", 10),
+                padx=14,
+                pady=12,
+                cursor="hand2",
+            )
+            button.grid(row=row, column=0, sticky="ew", pady=(0, 8))
+        self.protocol_database_rows.columnconfigure(0, weight=1)
+
+    def _open_saved_protocol(self, protocol_id):
+        with sqlite3.connect(DB_PATH) as connection:
+            row = connection.execute(
+                "SELECT snapshot_json FROM protocols WHERE id = ?",
+                (protocol_id,),
+            ).fetchone()
+        if not row:
+            messagebox.showerror(
+                "Протокол не найден",
+                "Не удалось найти выбранный протокол в базе данных.",
+                parent=self,
+            )
+            self._refresh_protocol_database()
+            return
+        try:
+            snapshot = json.loads(row[0])
+        except (TypeError, ValueError) as error:
+            messagebox.showerror(
+                "Не удалось открыть протокол",
+                str(error),
+                parent=self,
+            )
+            return
+
+        self._show_page("create_protocol")
+        self.protocol_current_snapshot = snapshot
+        self.protocol_current_id = protocol_id
+        self._render_protocol_snapshot(snapshot)
+        self._show_protocol_preview_page(is_saved=True)
+
     def _show_page(self, page_name):
-        if page_name == "settings":
+        if page_name not in self.navigation_buttons:
+            raise ValueError(f"Неизвестная страница: {page_name}")
+
+        self.settings_view.grid_remove()
+        for page in self.empty_pages.values():
+            page.grid_remove()
+        self.reference_header.grid_remove()
+        self.reference_tabs.grid_remove()
+        self.reference_content.grid_remove()
+
+        if page_name == "reference":
+            self.reference_header.grid()
+            self.reference_tabs.grid()
+            self.reference_content.grid()
+        elif page_name == "settings":
             self.settings_view.grid()
             self.settings_view.tkraise()
-            self.settings_nav_button.configure(
-                background="#2A3857",
-                foreground="#FFFFFF",
-                font=("Segoe UI", 10, "bold"),
-            )
-            self.reference_nav_button.configure(
-                background=COLORS["sidebar"],
-                foreground=COLORS["sidebar_muted"],
-                font=("Segoe UI", 10),
-            )
         else:
-            self.settings_view.grid_remove()
-            self.reference_nav_button.configure(
-                background="#2A3857",
-                foreground="#FFFFFF",
-                font=("Segoe UI", 10, "bold"),
-            )
-            self.settings_nav_button.configure(
-                background=COLORS["sidebar"],
-                foreground=COLORS["sidebar_muted"],
-                font=("Segoe UI", 10),
+            if page_name == "create_protocol":
+                self._refresh_protocol_organizations()
+                if self.protocol_current_id is not None:
+                    self.protocol_current_snapshot = None
+                    self.protocol_current_id = None
+                    self._show_protocol_step(1)
+            elif page_name == "protocol_database":
+                self._refresh_protocol_database()
+            page = self.empty_pages[page_name]
+            page.grid()
+            page.tkraise()
+
+        for name, button in self.navigation_buttons.items():
+            is_active = name == page_name
+            button.configure(
+                background="#2A3857" if is_active else COLORS["sidebar"],
+                foreground="#FFFFFF" if is_active else COLORS["sidebar_muted"],
+                font=(
+                    ("Segoe UI", 10, "bold")
+                    if is_active
+                    else ("Segoe UI", 10)
+                ),
             )
 
     def _build_object_page(self):
@@ -880,33 +3924,39 @@ class FieldNoteApp(tk.Tk):
         )
 
         self.org_name_entry = self._create_labeled_entry(
-            inner, 4, "Наименование организации", "our_org_name"
+            inner, 4, "Полное наименование организации", "our_org_name"
+        )
+        self.org_short_name_entry = self._create_labeled_entry(
+            inner,
+            6,
+            "Краткое наименование организации",
+            "our_org_short_name",
         )
         self.org_kpp_entry = self._create_labeled_entry(
-            inner, 6, "КПП", "our_org_kpp"
+            inner, 8, "КПП", "our_org_kpp"
         )
         self.org_ogrn_entry = self._create_labeled_entry(
-            inner, 8, "ОГРН", "our_org_ogrn"
+            inner, 10, "ОГРН", "our_org_ogrn"
         )
         self.org_address_entry = self._create_labeled_entry(
             inner,
-            10,
+            12,
             "Юридический адрес",
             "our_org_address",
             auto_grow=True,
         )
 
         ttk.Separator(inner, orient="horizontal").grid(
-            row=12,
+            row=14,
             column=0,
             columnspan=2,
             sticky="ew",
             pady=(18, 14),
         )
 
-        self._create_labeled_entry(
+        self.object_name_entry = self._create_labeled_entry(
             inner,
-            13,
+            15,
             "Наименование объекта",
             "object_name",
             "В соответствии с разрешением на строительство",
@@ -914,14 +3964,20 @@ class FieldNoteApp(tk.Tk):
         )
         self._create_labeled_entry(
             inner,
-            15,
+            17,
             "МВЗ",
             "mvz",
             "Место возникновения затрат",
         )
+        self.protocol_city_entry = self._create_labeled_entry(
+            inner,
+            19,
+            "Город составления протокола",
+            "object_city",
+        )
 
         ttk.Separator(inner, orient="horizontal").grid(
-            row=18,
+            row=22,
             column=0,
             columnspan=2,
             sticky="ew",
@@ -929,7 +3985,7 @@ class FieldNoteApp(tk.Tk):
         )
 
         responsible_header = ttk.Frame(inner, style="Surface.TFrame")
-        responsible_header.grid(row=19, column=0, columnspan=2, sticky="ew")
+        responsible_header.grid(row=23, column=0, columnspan=2, sticky="ew")
         ttk.Label(
             responsible_header,
             text="Ответственные лица организации",
@@ -954,7 +4010,7 @@ class FieldNoteApp(tk.Tk):
         add_button.pack(side="right")
 
         columns = ttk.Frame(inner, style="Surface.TFrame")
-        columns.grid(row=20, column=0, columnspan=2, sticky="ew", pady=(12, 6))
+        columns.grid(row=24, column=0, columnspan=2, sticky="ew", pady=(12, 6))
         columns.columnconfigure(0, weight=1)
         columns.columnconfigure(1, weight=1)
         columns.columnconfigure(2, weight=1)
@@ -972,10 +4028,10 @@ class FieldNoteApp(tk.Tk):
             ).grid(row=0, column=column, sticky="ew", padx=(0, 10))
 
         self.responsible_rows = ttk.Frame(inner, style="Surface.TFrame")
-        self.responsible_rows.grid(row=21, column=0, columnspan=2, sticky="ew")
+        self.responsible_rows.grid(row=25, column=0, columnspan=2, sticky="ew")
 
         ttk.Separator(inner, orient="horizontal").grid(
-            row=22,
+            row=26,
             column=0,
             columnspan=2,
             sticky="ew",
@@ -984,7 +4040,7 @@ class FieldNoteApp(tk.Tk):
 
         self._create_labeled_entry(
             inner,
-            23,
+            27,
             "Размер штрафа за просрочку по задаче (руб.)",
             "fine_task_delay",
             numeric=True,
@@ -992,7 +4048,7 @@ class FieldNoteApp(tk.Tk):
         )
         self._create_labeled_entry(
             inner,
-            25,
+            29,
             "Размер штрафа за непосещение совещания (руб.)",
             "fine_meeting_absence",
             numeric=True,
@@ -1000,11 +4056,18 @@ class FieldNoteApp(tk.Tk):
         )
         self._create_labeled_entry(
             inner,
-            27,
+            31,
             "Размер штрафа за непредоставление исполнительной документации (руб.)",
             "fine_executive_docs",
             numeric=True,
             correction_fields=True,
+        )
+        self.protocol_contract_text_entry = self._create_labeled_entry(
+            inner,
+            33,
+            "Текст со ссылкой на договор для вставки в протокол",
+            "protocol_contract_text",
+            auto_grow=True,
         )
 
         self._render_responsible_rows()
@@ -1062,6 +4125,8 @@ class FieldNoteApp(tk.Tk):
         self._lookup_organization()
 
     def _lookup_organization(self, force=False):
+        if self._closing:
+            return
         inn = self.org_inn_entry.get().strip()
         if not _is_valid_inn(inn):
             messagebox.showwarning(
@@ -1074,6 +4139,8 @@ class FieldNoteApp(tk.Tk):
         self._save_setting("our_org_inn", inn)
         last_lookup_inn = self._load_setting("our_org_last_lookup_inn")
         if not force and last_lookup_inn == inn:
+            return
+        if inn in self._organization_lookup_in_progress:
             return
 
         try:
@@ -1093,7 +4160,6 @@ class FieldNoteApp(tk.Tk):
             )
             return
 
-        self._save_setting("our_org_last_lookup_inn", inn)
         payload = json.dumps({"query": inn}).encode("utf-8")
         api_request = request.Request(
             "https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party",
@@ -1105,20 +4171,52 @@ class FieldNoteApp(tk.Tk):
             },
             method="POST",
         )
-        try:
-            with request.urlopen(api_request, timeout=10) as response:
-                result = json.loads(response.read().decode("utf-8"))
-        except error.HTTPError as exception:
+        entries = {
+            "our_org_name": self.org_name_entry,
+            "our_org_short_name": self.org_short_name_entry,
+            "our_org_kpp": self.org_kpp_entry,
+            "our_org_ogrn": self.org_ogrn_entry,
+            "our_org_address": self.org_address_entry,
+        }
+        initial_values = {
+            key: self._get_widget_value(entry)
+            for key, entry in entries.items()
+        }
+        self._organization_lookup_in_progress.add(inn)
+        self._run_in_background(
+            lambda: _fetch_dadata_response(api_request),
+            lambda result: self._on_organization_lookup_complete(
+                inn,
+                entries,
+                initial_values,
+                result,
+            ),
+        )
+        return True
+
+    def _on_organization_lookup_complete(
+        self,
+        inn,
+        entries,
+        initial_values,
+        response,
+    ):
+        self._organization_lookup_in_progress.discard(inn)
+        if self.org_inn_entry.get().strip() != inn:
+            return
+
+        status, result = response
+        if status == "http_error":
             messagebox.showerror(
                 "Ошибка Dadata",
-                f"Сервис вернул HTTP {exception.code}: {exception.reason}",
+                result,
                 parent=self,
             )
             return
-        except (error.URLError, TimeoutError, OSError, UnicodeDecodeError, ValueError) as exception:
+        if status == "request_error":
             messagebox.showerror(
                 "Не удалось обновить данные организации",
-                str(exception),
+                result,
                 parent=self,
             )
             return
@@ -1137,17 +4235,19 @@ class FieldNoteApp(tk.Tk):
         address_data = data.get("address") or {}
         values = {
             "our_org_name": name_data.get("full_with_opf") or "",
+            "our_org_short_name": (
+                name_data.get("short_with_opf")
+                or name_data.get("full_with_opf")
+                or ""
+            ),
             "our_org_kpp": data.get("kpp") or "",
             "our_org_ogrn": data.get("ogrn") or "",
             "our_org_address": address_data.get("value") or "",
         }
-        entries = (
-            self.org_name_entry,
-            self.org_kpp_entry,
-            self.org_ogrn_entry,
-            self.org_address_entry,
-        )
-        for (setting_key, value), entry in zip(values.items(), entries):
+        for setting_key, value in values.items():
+            entry = entries[setting_key]
+            if self._get_widget_value(entry) != initial_values[setting_key]:
+                continue
             self._save_setting(setting_key, value)
             if isinstance(entry, tk.Text):
                 entry.delete("1.0", tk.END)
@@ -1157,6 +4257,7 @@ class FieldNoteApp(tk.Tk):
                 entry.delete(0, tk.END)
                 entry.insert(0, value)
 
+        self._save_setting("our_org_last_lookup_inn", inn)
         updated_at = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
         self._save_setting("our_org_updated_at", updated_at)
         self.org_refresh_status.configure(
@@ -1184,6 +4285,7 @@ class FieldNoteApp(tk.Tk):
         entry_column=0,
         expand=False,
         entry_padx=0,
+        calendar_picker=False,
     ):
         label_frame = None
         title_row = None
@@ -1272,6 +4374,7 @@ class FieldNoteApp(tk.Tk):
             fields_frame.columnconfigure(1, weight=0)
             fields_frame.columnconfigure(2, weight=0)
 
+        calendar_container = None
         if auto_grow:
             entry = tk.Text(
                 entry_parent,
@@ -1290,6 +4393,16 @@ class FieldNoteApp(tk.Tk):
                 padx=10,
                 pady=8,
                 font=("Segoe UI", 10),
+            )
+        elif calendar_picker:
+            calendar_container = ttk.Frame(
+                entry_parent,
+                style="Surface.TFrame",
+            )
+            entry = ttk.Entry(
+                calendar_container,
+                style="Dark.TEntry",
+                width=entry_width,
             )
         else:
             entry = ttk.Entry(
@@ -1335,6 +4448,7 @@ class FieldNoteApp(tk.Tk):
                 entry_column=1,
                 expand=True,
                 entry_padx=8,
+                calendar_picker=True,
             )
             previous_entry = self._create_labeled_entry(
                 fields_frame,
@@ -1355,7 +4469,11 @@ class FieldNoteApp(tk.Tk):
             def toggle_correction_fields(
                 setting_key=key,
                 variable=adjusted,
-                date_field=date_entry,
+                date_container=getattr(
+                    date_entry,
+                    "_date_picker_container",
+                    date_entry,
+                ),
                 previous_field=previous_entry,
                 fields=fields_frame,
                 date_label=date_header,
@@ -1370,7 +4488,7 @@ class FieldNoteApp(tk.Tk):
                     fields.columnconfigure(0, weight=2)
                     fields.columnconfigure(1, weight=1)
                     fields.columnconfigure(2, weight=1)
-                    date_field.grid()
+                    date_container.grid()
                     previous_field.grid()
                     date_label.grid()
                     previous_label.grid()
@@ -1378,7 +4496,7 @@ class FieldNoteApp(tk.Tk):
                     fields.columnconfigure(0, weight=1)
                     fields.columnconfigure(1, weight=0)
                     fields.columnconfigure(2, weight=0)
-                    date_field.grid_remove()
+                    date_container.grid_remove()
                     previous_field.grid_remove()
                     date_label.grid_remove()
                     previous_label.grid_remove()
@@ -1397,7 +4515,11 @@ class FieldNoteApp(tk.Tk):
                 cursor="hand2",
             ).pack(side="right")
             if not was_adjusted:
-                date_entry.grid_remove()
+                getattr(
+                    date_entry,
+                    "_date_picker_container",
+                    date_entry,
+                ).grid_remove()
                 previous_entry.grid_remove()
                 date_header.grid_remove()
                 previous_header.grid_remove()
@@ -1405,6 +4527,18 @@ class FieldNoteApp(tk.Tk):
                 fields_frame.columnconfigure(0, weight=2)
                 fields_frame.columnconfigure(1, weight=1)
                 fields_frame.columnconfigure(2, weight=1)
+        elif calendar_picker:
+            calendar_container.grid(
+                row=row + (1 if show_label else 0),
+                column=entry_column,
+                columnspan=1 if compact else 2,
+                sticky="ew" if expand or not compact else "w",
+                pady=0 if compact else (0, 7),
+                padx=entry_padx,
+            )
+            entry._date_picker_container = calendar_container
+            entry.pack(side="left", fill="x", expand=True)
+            self._bind_date_picker(entry)
         else:
             entry.grid(
                 row=row + (1 if show_label else 0),
@@ -1423,9 +4557,12 @@ class FieldNoteApp(tk.Tk):
             entry.bind(
                 "<KeyRelease>",
                 lambda _event, setting_key=key, widget=entry:
-                self._save_setting(
-                    setting_key,
-                    self._get_widget_value(widget),
+                self._schedule_field_save(
+                    widget,
+                    lambda: self._save_setting(
+                        setting_key,
+                        self._get_widget_value(widget),
+                    ),
                 ),
             )
             entry.bind(
@@ -1461,7 +4598,13 @@ class FieldNoteApp(tk.Tk):
             entry.bind(
                 "<FocusOut>",
                 lambda _event, widget=entry, setting_key=key:
-                self._format_and_save_number(widget, setting_key),
+                self._flush_field_save(
+                    widget,
+                    lambda: self._format_and_save_number(
+                        widget,
+                        setting_key,
+                    ),
+                ),
             )
         else:
             if placeholder:
@@ -1483,14 +4626,24 @@ class FieldNoteApp(tk.Tk):
                         widget.configure(foreground=COLORS["muted"])
                         placeholder_state[0] = True
 
-                entry.bind("<FocusOut>", save_text_setting)
+                entry.bind(
+                    "<FocusOut>",
+                    lambda _event, widget=entry, save=save_text_setting:
+                    self._flush_field_save(
+                        widget,
+                        lambda: save(),
+                    ),
+                )
             else:
                 entry.bind(
                     "<FocusOut>",
                     lambda _event, setting_key=key, widget=entry:
-                    self._save_setting(
-                        setting_key,
-                        self._get_widget_value(widget),
+                    self._flush_field_save(
+                        widget,
+                        lambda: self._save_setting(
+                            setting_key,
+                            self._get_widget_value(widget),
+                        ),
                     ),
                 )
         self._bind_paste(
@@ -1505,11 +4658,17 @@ class FieldNoteApp(tk.Tk):
             entry.bind(
                 "<KeyRelease>",
                 lambda _event, widget=entry, setting_key=key:
-                self._format_and_save_number(widget, setting_key),
+                self._schedule_field_save(
+                    widget,
+                    lambda: self._format_and_save_number(
+                        widget,
+                        setting_key,
+                    ),
+                ),
                 add="+",
             )
         if isinstance(entry, tk.Text):
-                self._schedule_text_resize(entry)
+            self._schedule_text_resize(entry)
         return entry
 
     def _get_widget_value(self, widget):
@@ -1527,6 +4686,210 @@ class FieldNoteApp(tk.Tk):
 
     def _schedule_text_resize(self, widget):
         self.after_idle(lambda: self._resize_text_widget(widget))
+
+    def _bind_date_picker(self, entry):
+        def open_date_picker_on_entry_click(_event):
+            self.after_idle(lambda: self._open_date_picker(entry))
+
+        entry.bind("<Button-1>", open_date_picker_on_entry_click, add="+")
+
+    def _open_date_picker(self, entry):
+        current_popup = getattr(self, "_date_picker_popup", None)
+        if current_popup and current_popup.winfo_exists():
+            if getattr(self, "_date_picker_entry", None) is entry:
+                current_popup.destroy()
+                self._date_picker_popup = None
+                self._date_picker_entry = None
+                return
+            if current_popup.grab_current() == current_popup:
+                current_popup.grab_release()
+            current_popup.destroy()
+
+        selected_text = entry.get().strip()
+        try:
+            selected_date = datetime.strptime(
+                selected_text,
+                "%d/%m/%Y" if "/" in selected_text else "%d.%m.%Y",
+            )
+        except ValueError:
+            selected_date = datetime.now()
+        displayed_month = [
+            datetime(selected_date.year, selected_date.month, 1)
+        ]
+
+        popup = tk.Toplevel(self)
+        self._date_picker_popup = popup
+        self._date_picker_entry = entry
+        popup.transient(self)
+        popup.configure(background=COLORS["border"])
+        popup.resizable(False, False)
+        popup.wm_overrideredirect(True)
+
+        def close_popup():
+            if popup.grab_current() == popup:
+                popup.grab_release()
+            popup.destroy()
+            if getattr(self, "_date_picker_popup", None) is popup:
+                self._date_picker_popup = None
+                self._date_picker_entry = None
+            entry.focus_force()
+
+        popup.bind("<Escape>", lambda _event: close_popup())
+
+        content = tk.Frame(
+            popup,
+            background=COLORS["surface"],
+            padx=10,
+            pady=10,
+        )
+        content.pack(padx=1, pady=1)
+
+        month_names = (
+            "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+            "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+        )
+
+        def move_month(offset):
+            month = displayed_month[0]
+            month_index = month.month - 1 + offset
+            year = month.year + month_index // 12
+            month_number = month_index % 12 + 1
+            displayed_month[0] = datetime(year, month_number, 1)
+            render_month()
+
+        def choose_day(day):
+            date_value = displayed_month[0].replace(day=day)
+            clear_placeholder = getattr(
+                entry,
+                "_fieldnote_clear_placeholder",
+                None,
+            )
+            if clear_placeholder:
+                clear_placeholder()
+            elif hasattr(entry, "_protocol_placeholder"):
+                self._clear_protocol_date_placeholder(entry)
+            entry.delete(0, tk.END)
+            entry.insert(0, date_value.strftime("%d/%m/%Y"))
+            entry.configure(foreground=COLORS["text"])
+            entry.event_generate("<<DateSelected>>")
+            entry.event_generate("<FocusOut>")
+            close_popup()
+
+        def render_month():
+            for child in content.winfo_children():
+                child.destroy()
+
+            title_bar = tk.Frame(content, background=COLORS["surface"])
+            title_bar.grid(row=0, column=0, columnspan=7, sticky="ew")
+            for column in range(7):
+                title_bar.grid_columnconfigure(column, weight=1)
+            tk.Button(
+                title_bar,
+                text="‹",
+                command=lambda: move_month(-1),
+                background=COLORS["surface_alt"],
+                foreground=COLORS["text"],
+                activebackground=COLORS["border"],
+                borderwidth=0,
+                relief="flat",
+                font=("Segoe UI", 12),
+                padx=8,
+                cursor="hand2",
+            ).grid(row=0, column=0, sticky="w")
+            tk.Label(
+                title_bar,
+                text=(
+                    f"{month_names[displayed_month[0].month - 1]} "
+                    f"{displayed_month[0].year}"
+                ),
+                background=COLORS["surface"],
+                foreground=COLORS["text"],
+                font=("Segoe UI", 10, "bold"),
+            ).grid(row=0, column=1, columnspan=5)
+            tk.Button(
+                title_bar,
+                text="›",
+                command=lambda: move_month(1),
+                background=COLORS["surface_alt"],
+                foreground=COLORS["text"],
+                activebackground=COLORS["border"],
+                borderwidth=0,
+                relief="flat",
+                font=("Segoe UI", 12),
+                padx=8,
+                cursor="hand2",
+            ).grid(row=0, column=6, sticky="e")
+
+            weekdays = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+            for column, weekday in enumerate(weekdays):
+                tk.Label(
+                    content,
+                    text=weekday,
+                    background=COLORS["surface"],
+                    foreground=COLORS["muted"],
+                    font=("Segoe UI", 8, "bold"),
+                    width=4,
+                    pady=8,
+                ).grid(row=1, column=column)
+
+            weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(
+                displayed_month[0].year,
+                displayed_month[0].month,
+            )
+            for week_index, week in enumerate(weeks, start=2):
+                for column, day in enumerate(week):
+                    if not day:
+                        continue
+                    is_today = (
+                        displayed_month[0].year == datetime.now().year
+                        and displayed_month[0].month == datetime.now().month
+                        and day == datetime.now().day
+                    )
+                    tk.Button(
+                        content,
+                        text=str(day),
+                        command=lambda value=day: choose_day(value),
+                        background=(
+                            COLORS["accent"] if is_today
+                            else COLORS["surface_alt"]
+                        ),
+                        foreground=(
+                            "#0B1220" if is_today else COLORS["text"]
+                        ),
+                        activebackground=COLORS["accent_hover"],
+                        activeforeground="#0B1220",
+                        borderwidth=0,
+                        relief="flat",
+                        font=("Segoe UI", 9),
+                        width=3,
+                        pady=5,
+                        cursor="hand2",
+                    ).grid(
+                        row=week_index,
+                        column=column,
+                        padx=2,
+                        pady=2,
+                    )
+
+        render_month()
+        popup.update_idletasks()
+        x = entry.winfo_rootx()
+        y = entry.winfo_rooty() + entry.winfo_height()
+        width = popup.winfo_reqwidth()
+        height = popup.winfo_reqheight()
+        bottom = self._get_monitor_work_area(entry)[3]
+        if y + height > bottom:
+            y = entry.winfo_rooty() - height
+        popup.geometry(f"{width}x{height}")
+        self._place_popup_near_widget(
+            popup,
+            entry,
+            x,
+            y,
+            width,
+            height,
+        )
+        popup.lift()
 
     @staticmethod
     def _format_number(value):
@@ -1648,7 +5011,10 @@ class FieldNoteApp(tk.Tk):
                 entry.insert("insert", text)
             if value_formatter:
                 value_formatter(entry)
-            save_callback(entry)
+            self._flush_field_save(
+                entry,
+                lambda: save_callback(entry),
+            )
             return "break"
 
         entry._fieldnote_paste_callback = paste
@@ -1724,6 +5090,7 @@ class FieldNoteApp(tk.Tk):
             return None
 
     def _render_responsible_rows(self):
+        self._flush_pending_field_saves()
         for widget in self.responsible_rows.winfo_children():
             widget.destroy()
 
@@ -1807,8 +5174,17 @@ class FieldNoteApp(tk.Tk):
                         self._get_widget_value(widget),
                     )
 
-                entry.bind("<KeyRelease>", save_responsible)
-                entry.bind("<FocusOut>", save_responsible, add="+")
+                entry.bind(
+                    "<KeyRelease>",
+                    lambda _event, widget=entry, save=save_responsible:
+                    self._schedule_field_save(widget, save),
+                )
+                entry.bind(
+                    "<FocusOut>",
+                    lambda _event, widget=entry, save=save_responsible:
+                    self._flush_field_save(widget, save),
+                    add="+",
+                )
                 self._bind_paste(
                     entry,
                     lambda widget, save=save_responsible:
@@ -1895,6 +5271,22 @@ class FieldNoteApp(tk.Tk):
 
         tk.Button(
             header,
+            text="Экспортировать",
+            command=self._export_contractors,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=10,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="right", padx=(8, 0))
+
+        tk.Button(
+            header,
             text="+ Добавить",
             command=self._add_contractor,
             background=COLORS["accent"],
@@ -1926,6 +5318,16 @@ class FieldNoteApp(tk.Tk):
         )
         vscroll.pack(side="right", fill="y")
 
+        header_canvas = tk.Canvas(
+            table,
+            background=COLORS["surface"],
+            highlightthickness=0,
+            borderwidth=0,
+            height=0,
+        )
+        self.contractors_header_canvas = header_canvas
+        header_canvas.pack(side="top", fill="x")
+
         canvas = tk.Canvas(
             table,
             background=COLORS["surface"],
@@ -1935,7 +5337,7 @@ class FieldNoteApp(tk.Tk):
         )
         self.contractors_canvas = canvas
         canvas.pack(side="top", fill="both", expand=True)
-        hscroll.configure(command=canvas.xview)
+        hscroll.configure(command=self._scroll_contractors_horizontally)
         canvas.configure(yscrollcommand=vscroll.set)
         vscroll.configure(command=canvas.yview)
 
@@ -1947,15 +5349,11 @@ class FieldNoteApp(tk.Tk):
         )
         self.contractors_rows.bind(
             "<Configure>",
-            lambda _event: canvas.configure(
-                scrollregion=canvas.bbox("all")
-            ),
+            lambda _event: self._update_contractors_scrollregion(),
         )
         canvas.bind(
             "<Configure>",
-            lambda event: canvas.configure(
-                scrollregion=canvas.bbox("all")
-            ),
+            lambda _event: self._update_contractors_scrollregion(),
         )
         self.contractors_empty = ttk.Frame(
             self.contractors_rows,
@@ -1975,6 +5373,990 @@ class FieldNoteApp(tk.Tk):
 
         self._render_contractor_rows()
 
+    def _get_contractor_export_records(self):
+        with sqlite3.connect(DB_PATH) as connection:
+            contractors = connection.execute(
+                """
+                SELECT id, inn, organization_name, director_position,
+                       director_full_name, director_basis, email,
+                       contract_number, contract_date, contract_subject,
+                       legal_address
+                FROM contractors
+                """
+            ).fetchall()
+            responsible_people = connection.execute(
+                """
+                SELECT contractor_id, position, full_name,
+                       authority_document, email
+                FROM contractor_responsible_persons
+                ORDER BY contractor_id, sort_order, id
+                """
+            ).fetchall()
+            contracts = connection.execute(
+                """
+                SELECT contractor_id, contract_number, contract_date,
+                       contract_subject
+                FROM contractor_contracts
+                ORDER BY contractor_id, sort_order, id
+                """
+            ).fetchall()
+
+        contractors.sort(key=self._contractor_sort_key)
+        people_by_contractor = {}
+        for (
+            contractor_id,
+            position,
+            full_name,
+            document,
+            email,
+        ) in responsible_people:
+            parts = [
+                f"Должность: {position}" if position else "",
+                f"ФИО: {full_name}" if full_name else "",
+                f"Документ о полномочиях: {document}" if document else "",
+                f"Email: {email}" if email else "",
+            ]
+            entry = "; ".join(part for part in parts if part)
+            if entry:
+                people_by_contractor.setdefault(contractor_id, []).append(entry)
+
+        contracts_by_contractor = {}
+        for contractor_id, number, date, subject in contracts:
+            if number or date or subject:
+                contracts_by_contractor.setdefault(contractor_id, []).append(
+                    (number, date, subject)
+                )
+
+        records = []
+        for row in contractors:
+            (
+                contractor_id,
+                inn,
+                organization_name,
+                director_position,
+                director_full_name,
+                director_basis,
+                email,
+                contract_number,
+                contract_date,
+                contract_subject,
+                legal_address,
+            ) = row
+            contractor_contracts = []
+            if contract_number or contract_date or contract_subject:
+                contractor_contracts.append(
+                    (contract_number, contract_date, contract_subject)
+                )
+            contractor_contracts.extend(
+                contracts_by_contractor.get(contractor_id, [])
+            )
+            if not contractor_contracts:
+                contractor_contracts.append(("", "", ""))
+
+            for number, date, subject in contractor_contracts:
+                records.append(
+                    {
+                        "ИНН": inn,
+                        "Наименование организации": organization_name,
+                        "Должность руководителя": director_position,
+                        "ФИО руководителя": director_full_name,
+                        "Основание полномочий": director_basis,
+                        "Email": email,
+                        "Номер договора": number,
+                        "Дата договора": date,
+                        "Предмет договора": subject,
+                        "Юридический адрес": legal_address,
+                        "Дополнительные ответственные лица": "\n".join(
+                            people_by_contractor.get(contractor_id, [])
+                        ),
+                    }
+                )
+        return records
+
+    @staticmethod
+    def _create_contractors_workbook(records):
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = "Подрядчики"
+        worksheet.append(CONTRACTOR_EXPORT_HEADERS)
+
+        header_fill = PatternFill("solid", fgColor="263A5A")
+        for cell in worksheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = header_fill
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+        for values in records:
+            worksheet.append(
+                [values[header] for header in CONTRACTOR_EXPORT_HEADERS]
+            )
+        for row in worksheet.iter_rows(min_row=2):
+            for cell in row:
+                cell.data_type = "s"
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+        contract_number_width = min(
+            255,
+            max(
+                20,
+                len(CONTRACTOR_EXPORT_HEADERS[6]) + 2,
+                max(
+                    (
+                        len(str(values[CONTRACTOR_EXPORT_HEADERS[6]]))
+                        for values in records
+                    ),
+                    default=0,
+                ) + 2,
+            ),
+        )
+        column_widths = (
+            16,
+            36,
+            24,
+            28,
+            32,
+            30,
+            contract_number_width,
+            18,
+            38,
+            48,
+            52,
+        )
+        for index, width in enumerate(column_widths, start=1):
+            worksheet.column_dimensions[
+                worksheet.cell(row=1, column=index).column_letter
+            ].width = width
+        worksheet.row_dimensions[1].height = 32
+        worksheet.freeze_panes = "A2"
+        worksheet.auto_filter.ref = worksheet.dimensions
+        workbook.properties.title = "Список подрядчиков"
+        output = BytesIO()
+        workbook.save(output)
+        return output.getvalue()
+
+    @staticmethod
+    def _create_contractors_pdf(records):
+        font_path = Path("C:/Windows/Fonts/arial.ttf")
+        if not font_path.is_file():
+            raise OSError(f"Не найден шрифт для PDF: {font_path}")
+        bold_font_path = Path("C:/Windows/Fonts/arialbd.ttf")
+        if not bold_font_path.is_file():
+            raise OSError(f"Не найден шрифт для PDF: {bold_font_path}")
+        font_name = "FieldNoteArial"
+        bold_font_name = "FieldNoteArialBold"
+        if font_name not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(font_name, str(font_path)))
+        if bold_font_name not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(bold_font_name, str(bold_font_path)))
+
+        output = BytesIO()
+        document = SimpleDocTemplate(
+            output,
+            pagesize=landscape(A3),
+            rightMargin=12 * mm,
+            leftMargin=12 * mm,
+            topMargin=12 * mm,
+            bottomMargin=15 * mm,
+            title="Список подрядчиков",
+        )
+        styles = getSampleStyleSheet()
+        title_style = ParagraphStyle(
+            "ContractorExportTitle",
+            parent=styles["Title"],
+            fontName=font_name,
+            fontSize=16,
+            leading=20,
+            alignment=0,
+            textColor=colors.HexColor("#172554"),
+            spaceAfter=12,
+        )
+        header_style = ParagraphStyle(
+            "ContractorExportHeader",
+            parent=styles["BodyText"],
+            fontName=bold_font_name,
+            fontSize=6,
+            leading=7,
+            textColor=colors.white,
+            wordWrap="CJK",
+        )
+        cell_style = ParagraphStyle(
+            "ContractorExportCell",
+            parent=styles["BodyText"],
+            fontName=font_name,
+            fontSize=6,
+            leading=7,
+            wordWrap="CJK",
+        )
+
+        story = [
+            Paragraph("Список подрядчиков", title_style),
+            Paragraph(
+                f"Дата экспорта: {datetime.now().strftime('%d.%m.%Y')}",
+                cell_style,
+            ),
+            Spacer(1, 8),
+        ]
+        table_rows = [
+            [
+                Paragraph(escape(header), header_style)
+                for header in CONTRACTOR_EXPORT_HEADERS
+            ]
+        ]
+        for values in records:
+            table_rows.append(
+                [
+                    Paragraph(
+                        escape(str(values[header])).replace("\n", "<br/>")
+                        or "—",
+                        cell_style,
+                    )
+                    for header in CONTRACTOR_EXPORT_HEADERS
+                ]
+            )
+        available_width = landscape(A3)[0] - 24 * mm
+        relative_widths = (40, 100, 65, 75, 75, 75, 70, 50, 95, 125, 115)
+        width_scale = available_width / sum(relative_widths)
+        table = Table(
+            table_rows,
+            colWidths=[width * width_scale for width in relative_widths],
+            repeatRows=1,
+            hAlign="LEFT",
+        )
+        table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#263A5A")),
+                    ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#CBD5E1")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ]
+            )
+        )
+        story.append(table)
+
+        def draw_page_number(canvas, _document):
+            canvas.saveState()
+            canvas.setFont("Helvetica", 8)
+            canvas.setFillColor(colors.HexColor("#64748B"))
+            canvas.drawRightString(
+                landscape(A3)[0] - 12 * mm,
+                7 * mm,
+                str(canvas.getPageNumber()),
+            )
+            canvas.restoreState()
+
+        document.build(
+            story,
+            onFirstPage=draw_page_number,
+            onLaterPages=draw_page_number,
+        )
+        return output.getvalue()
+
+    @staticmethod
+    def _create_protocol_workbook(snapshot):
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = "Протокол"
+        worksheet.sheet_view.showGridLines = False
+        widths = (8, 52, 48, 16)
+        for column, width in enumerate(widths, start=1):
+            worksheet.column_dimensions[
+                get_column_letter(column)
+            ].width = width
+
+        thin_black = Side(style="thin", color="000000")
+        cell_border = Border(
+            left=thin_black,
+            right=thin_black,
+            top=thin_black,
+            bottom=thin_black,
+        )
+        base_font = Font(name="Times New Roman", size=11, color="000000")
+
+        def append_full_width(value, bold=False, size=11, align="left"):
+            is_empty_sheet = (
+                worksheet.max_row == 1
+                and worksheet["A1"].value is None
+                and not worksheet.merged_cells.ranges
+            )
+            row_number = 1 if is_empty_sheet else worksheet.max_row + 1
+            worksheet.merge_cells(
+                start_row=row_number,
+                start_column=1,
+                end_row=row_number,
+                end_column=4,
+            )
+            cell = worksheet.cell(row=row_number, column=1, value=value)
+            cell.font = Font(
+                name="Times New Roman",
+                size=size,
+                bold=bold,
+                color="000000",
+            )
+            cell.alignment = Alignment(
+                horizontal=align,
+                vertical="center",
+                wrap_text=True,
+            )
+            estimated_lines = max(1, (len(str(value)) + 105) // 106)
+            worksheet.row_dimensions[row_number].height = max(
+                18,
+                estimated_lines * 16,
+            )
+            return row_number
+
+        organization_name = snapshot.get("organization_name", "")
+        short_name = snapshot.get("short_name", "")
+        if organization_name:
+            append_full_width(organization_name, bold=True, size=15, align="center")
+        if short_name:
+            append_full_width(f"({short_name})", bold=True, size=14, align="center")
+        address = snapshot.get("address", "")
+        if address:
+            append_full_width(
+                f"Юридический адрес: {address}",
+                align="center",
+            )
+        requisites = snapshot.get("requisites", [])
+        if requisites:
+            append_full_width(", ".join(requisites), align="center")
+        worksheet.append([""])
+        worksheet.merge_cells(
+            start_row=worksheet.max_row,
+            start_column=1,
+            end_row=worksheet.max_row,
+            end_column=4,
+        )
+        append_full_width("ПРОТОКОЛ", bold=True, size=14, align="center")
+
+        metadata_row = worksheet.max_row + 1
+        worksheet.merge_cells(
+            start_row=metadata_row,
+            start_column=1,
+            end_row=metadata_row,
+            end_column=3,
+        )
+        worksheet.cell(
+            row=metadata_row,
+            column=1,
+            value=f"Дата:   {snapshot.get('protocol_date', '')}",
+        )
+        worksheet.cell(
+            row=metadata_row,
+            column=4,
+            value=f"№   {snapshot.get('protocol_number', '')}",
+        )
+        worksheet.cell(row=metadata_row, column=1).alignment = Alignment(
+            vertical="center"
+        )
+        worksheet.cell(row=metadata_row, column=4).alignment = Alignment(
+            horizontal="right",
+            vertical="center",
+        )
+        worksheet.cell(row=metadata_row, column=1).font = base_font
+        worksheet.cell(row=metadata_row, column=4).font = base_font
+        append_full_width(
+            f"г. {snapshot.get('city', '')}",
+            align="center",
+        )
+        if snapshot.get("meeting_text"):
+            append_full_width(snapshot["meeting_text"])
+        if snapshot.get("responsible_people"):
+            append_full_width(snapshot["responsible_people"])
+        resolution_row = append_full_width(
+            snapshot.get("resolution_title", "ПОСТАНОВИЛИ:"),
+            bold=True,
+        )
+        worksheet.row_dimensions[resolution_row].height = 24
+
+        headers = (
+            "№ п/п",
+            "Содержание поручения",
+            "Ответственный исполнитель (Ф.И.О.) / организация",
+            "Срок выполнения",
+        )
+        worksheet.append(headers)
+        task_header_row = worksheet.max_row
+        worksheet.row_dimensions[task_header_row].height = 34
+        for cell in worksheet[task_header_row]:
+            cell.font = Font(
+                name="Times New Roman",
+                size=11,
+                bold=True,
+                color="000000",
+            )
+            cell.alignment = Alignment(
+                horizontal="center",
+                vertical="center",
+                wrap_text=True,
+            )
+            cell.border = cell_border
+
+        for index, task in enumerate(snapshot.get("tasks", []), start=1):
+            responsibility_details = [
+                task.get("organization", ""),
+                task.get("responsible_person", ""),
+                (
+                    f"ИНН {task['organization_inn']}"
+                    if task.get("organization_inn")
+                    else ""
+                ),
+                task.get("contract", ""),
+            ]
+            worksheet.append(
+                [
+                    str(index),
+                    task.get("content", ""),
+                    "\n".join(value for value in responsibility_details if value),
+                    task.get("due_date", ""),
+                ]
+            )
+            row_number = worksheet.max_row
+            values = worksheet[row_number]
+            row_lines = 1
+            for column, cell in enumerate(values):
+                cell.font = base_font
+                cell.border = cell_border
+                cell.alignment = Alignment(
+                    horizontal=(
+                        "left" if column == 1 else "center"
+                    ),
+                    vertical="center",
+                    wrap_text=True,
+                )
+                text = str(cell.value or "")
+                estimate = sum(
+                    max(1, (len(line) + widths[column] - 1) // widths[column])
+                    for line in text.splitlines()
+                ) or 1
+                row_lines = max(row_lines, estimate)
+            worksheet.row_dimensions[row_number].height = max(
+                34,
+                row_lines * 15 + 10,
+            )
+
+        worksheet.append([""])
+        worksheet.merge_cells(
+            start_row=worksheet.max_row,
+            start_column=1,
+            end_row=worksheet.max_row,
+            end_column=4,
+        )
+        append_full_width(
+            "Задачи со сроком исполнения «Постоянно» указаны "
+            "в приложении к настоящему протоколу."
+        )
+        absent_organizations = snapshot.get("absent_organizations", [])
+        if absent_organizations:
+            protocol_date = snapshot.get("protocol_date", "")
+            date_text = f"{protocol_date}г. " if protocol_date else ""
+            append_full_width(
+                f"На совещании {date_text}отсутствовали уполномоченные "
+                "представители следующих субподрядных организаций:"
+            )
+            for organization in absent_organizations:
+                append_full_width(f"- {organization};")
+            contract_text = snapshot.get("contract_text", "")
+            if contract_text:
+                append_full_width(contract_text)
+
+        for full_name in snapshot.get("object_signatories", []):
+            append_full_width(f"_________________  {full_name}")
+        append_full_width("ОЗНАКОМЛЕН:", bold=True)
+        for acknowledgment in snapshot.get("acknowledgments", []):
+            signatories = [
+                value
+                for value in acknowledgment.get("signatories", [])
+                if value
+            ]
+            row_number = worksheet.max_row + 1
+            worksheet.merge_cells(
+                start_row=row_number,
+                start_column=1,
+                end_row=row_number,
+                end_column=2,
+            )
+            worksheet.merge_cells(
+                start_row=row_number,
+                start_column=3,
+                end_row=row_number,
+                end_column=4,
+            )
+            organization_cell = worksheet.cell(
+                row=row_number,
+                column=1,
+                value=acknowledgment.get("organization", ""),
+            )
+            signature_cell = worksheet.cell(
+                row=row_number,
+                column=3,
+                value=(
+                    "____________________________/ "
+                    f"{'; '.join(signatories)}/"
+                ),
+            )
+            organization_cell.font = base_font
+            signature_cell.font = base_font
+            organization_cell.alignment = Alignment(vertical="center")
+            signature_cell.alignment = Alignment(vertical="center")
+            worksheet.row_dimensions[row_number].height = 22
+
+        for row in worksheet.iter_rows():
+            for cell in row:
+                if isinstance(cell, MergedCell):
+                    continue
+                if cell.font.name is None:
+                    cell.font = base_font
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+        worksheet.print_title_rows = (
+            f"{task_header_row}:{task_header_row}"
+        )
+        worksheet.print_area = f"A1:D{worksheet.max_row}"
+        worksheet.sheet_properties.pageSetUpPr.fitToPage = True
+        worksheet.page_setup.fitToWidth = 1
+        worksheet.page_setup.fitToHeight = 0
+        worksheet.page_setup.orientation = "portrait"
+        worksheet.page_setup.paperSize = worksheet.PAPERSIZE_A4
+        margin_inches = PROTOCOL_PAGE_MARGIN_MM / 25.4
+        worksheet.page_margins.left = margin_inches
+        worksheet.page_margins.right = margin_inches
+        worksheet.page_margins.top = margin_inches
+        worksheet.page_margins.bottom = margin_inches
+        workbook.properties.title = (
+            f"Протокол №{snapshot.get('protocol_number', '')} "
+            f"от {snapshot.get('protocol_date', '')}"
+        )
+        output = BytesIO()
+        workbook.save(output)
+        return output.getvalue()
+
+    @staticmethod
+    def _create_protocol_pdf(snapshot):
+        font_path = Path("C:/Windows/Fonts/times.ttf")
+        if not font_path.is_file():
+            raise OSError(f"Не найден шрифт для PDF: {font_path}")
+        bold_font_path = Path("C:/Windows/Fonts/timesbd.ttf")
+        if not bold_font_path.is_file():
+            raise OSError(f"Не найден шрифт для PDF: {bold_font_path}")
+        font_name = "FieldNoteTimes"
+        bold_font_name = "FieldNoteTimesBold"
+        if font_name not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(font_name, str(font_path)))
+        if bold_font_name not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(bold_font_name, str(bold_font_path)))
+
+        output = BytesIO()
+        document = SimpleDocTemplate(
+            output,
+            pagesize=A4,
+            rightMargin=PROTOCOL_PAGE_MARGIN_MM * mm,
+            leftMargin=PROTOCOL_PAGE_MARGIN_MM * mm,
+            topMargin=PROTOCOL_PAGE_MARGIN_MM * mm,
+            bottomMargin=PROTOCOL_PAGE_MARGIN_MM * mm,
+            title=(
+                f"Протокол №{snapshot.get('protocol_number', '')} "
+                f"от {snapshot.get('protocol_date', '')}"
+            ),
+        )
+        styles = getSampleStyleSheet()
+        body_style = ParagraphStyle(
+            "ProtocolExportBody",
+            parent=styles["BodyText"],
+            fontName=font_name,
+            fontSize=10,
+            leading=12,
+            textColor=colors.black,
+            spaceAfter=3,
+            wordWrap="CJK",
+        )
+        centered_style = ParagraphStyle(
+            "ProtocolExportCentered",
+            parent=body_style,
+            alignment=1,
+        )
+        title_style = ParagraphStyle(
+            "ProtocolExportTitle",
+            parent=body_style,
+            fontName=bold_font_name,
+            fontSize=13,
+            leading=16,
+            alignment=1,
+            textColor=colors.black,
+            spaceBefore=6,
+            spaceAfter=8,
+        )
+        header_style = ParagraphStyle(
+            "ProtocolExportHeader",
+            parent=body_style,
+            fontName=bold_font_name,
+            fontSize=9,
+            leading=11,
+            textColor=colors.black,
+            alignment=1,
+            spaceAfter=0,
+        )
+        bold_style = ParagraphStyle(
+            "ProtocolExportBold",
+            parent=body_style,
+            fontName=bold_font_name,
+        )
+
+        def paragraph(value, style=body_style):
+            text = escape(str(value)).replace("\n", "<br/>")
+            return Paragraph(text or "—", style)
+
+        story = []
+        if snapshot.get("organization_name"):
+            company_style = ParagraphStyle(
+                "ProtocolExportCompany",
+                parent=bold_style,
+                fontSize=15,
+                leading=18,
+                alignment=1,
+                spaceAfter=1,
+            )
+            story.append(paragraph(snapshot["organization_name"], company_style))
+        if snapshot.get("short_name"):
+            short_name_style = ParagraphStyle(
+                "ProtocolExportShortName",
+                parent=bold_style,
+                fontSize=14,
+                leading=17,
+                alignment=1,
+                spaceAfter=5,
+            )
+            story.append(paragraph(f"({snapshot['short_name']})", short_name_style))
+        story.append(HRFlowable(
+            width="100%",
+            thickness=0.7,
+            color=colors.black,
+            spaceBefore=2,
+            spaceAfter=4,
+        ))
+        if snapshot.get("address"):
+            story.append(
+                paragraph(
+                    f"Юридический адрес: {snapshot['address']}",
+                    centered_style,
+                )
+            )
+        requisites = snapshot.get("requisites", [])
+        if requisites:
+            story.append(paragraph(", ".join(requisites), centered_style))
+        story.append(paragraph("ПРОТОКОЛ", title_style))
+        metadata = [[
+            paragraph(f"Дата: {snapshot.get('protocol_date', '')}"),
+            paragraph(f"№ {snapshot.get('protocol_number', '')}"),
+        ]]
+        metadata_table = Table(
+            metadata,
+            colWidths=[(A4[0] - 32 * mm) / 2] * 2,
+        )
+        metadata_table.setStyle(
+            TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ])
+        )
+        story.append(metadata_table)
+        if snapshot.get("city"):
+            story.append(paragraph(f"г. {snapshot['city']}", centered_style))
+        if snapshot.get("meeting_text"):
+            story.append(paragraph(snapshot["meeting_text"]))
+        if snapshot.get("responsible_people"):
+            story.append(paragraph(snapshot["responsible_people"]))
+        story.append(paragraph(
+            snapshot.get("resolution_title", "ПОСТАНОВИЛИ:"),
+            bold_style,
+        ))
+
+        table_headers = (
+            "№ п/п",
+            "Содержание поручения",
+            "Ответственный исполнитель (Ф.И.О.) / организация",
+            "Срок выполнения",
+        )
+        table_rows = [
+            [paragraph(value, header_style) for value in table_headers]
+        ]
+        for index, task in enumerate(snapshot.get("tasks", []), start=1):
+            responsibility_details = [
+                task.get("organization", ""),
+                task.get("responsible_person", ""),
+                (
+                    f"ИНН {task['organization_inn']}"
+                    if task.get("organization_inn")
+                    else ""
+                ),
+                task.get("contract", ""),
+            ]
+            table_rows.append(
+                [
+                    paragraph(index, centered_style),
+                    paragraph(task.get("content", "")),
+                    paragraph(
+                        "\n".join(
+                            value
+                            for value in responsibility_details
+                            if value
+                        ),
+                        centered_style,
+                    ),
+                    paragraph(task.get("due_date", ""), centered_style),
+                ]
+            )
+        available_width = A4[0] - 2 * PROTOCOL_PAGE_MARGIN_MM * mm
+        relative_widths = (8, 39, 39, 14)
+        width_scale = available_width / sum(relative_widths)
+        task_table = Table(
+            table_rows,
+            colWidths=[width * width_scale for width in relative_widths],
+            repeatRows=1,
+            hAlign="LEFT",
+            splitByRow=1,
+        )
+        task_table.setStyle(
+            TableStyle([
+                ("GRID", (0, 0), (-1, -1), 0.6, colors.black),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ])
+        )
+        story.extend([
+            Spacer(1, 6),
+            task_table,
+            Spacer(1, 10),
+            paragraph(
+                "Задачи со сроком исполнения «Постоянно» указаны "
+                "в приложении к настоящему протоколу."
+            ),
+        ])
+        absent_organizations = snapshot.get("absent_organizations", [])
+        if absent_organizations:
+            protocol_date = snapshot.get("protocol_date", "")
+            date_text = f"{protocol_date}г. " if protocol_date else ""
+            story.append(paragraph(
+                f"На совещании {date_text}отсутствовали уполномоченные "
+                "представители следующих субподрядных организаций:"
+            ))
+            for organization in absent_organizations:
+                story.append(paragraph(f"- {organization};"))
+            if snapshot.get("contract_text"):
+                story.append(paragraph(snapshot["contract_text"]))
+
+        signature_style = ParagraphStyle(
+            "ProtocolExportSignature",
+            parent=body_style,
+            spaceAfter=8,
+        )
+        for full_name in snapshot.get("object_signatories", []):
+            story.append(
+                paragraph(f"_________________  {full_name}", signature_style)
+            )
+        story.append(paragraph("ОЗНАКОМЛЕН:", bold_style))
+        acknowledgment_rows = []
+        for acknowledgment in snapshot.get("acknowledgments", []):
+            signatories = [
+                value
+                for value in acknowledgment.get("signatories", [])
+                if value
+            ]
+            acknowledgment_rows.append(
+                [
+                    paragraph(acknowledgment.get("organization", "")),
+                    paragraph(
+                        "____________________________/ "
+                        f"{'; '.join(signatories)}/"
+                    ),
+                ]
+            )
+        if acknowledgment_rows:
+            acknowledgment_table = Table(
+                acknowledgment_rows,
+                colWidths=[available_width * 0.44, available_width * 0.56],
+                hAlign="LEFT",
+            )
+            acknowledgment_table.setStyle(
+                TableStyle([
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ])
+            )
+            story.append(acknowledgment_table)
+        document.build(story)
+        return output.getvalue()
+
+    def _export_current_protocol(self):
+        snapshot = self.protocol_current_snapshot
+        if not snapshot:
+            messagebox.showerror(
+                "Не удалось экспортировать протокол",
+                "Нет сформированного протокола для экспорта.",
+                parent=self,
+            )
+            return
+        selected_type = tk.StringVar(self, value="Excel (*.xlsx)")
+        number = snapshot.get("protocol_number", "").strip() or "без_номера"
+        date = snapshot.get("protocol_date", "").strip() or "без_даты"
+        initial_name = re.sub(
+            r'[<>:"/\\|?*]+',
+            "_",
+            f"Протокол №{number} от {date}",
+        )
+        selected_path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Экспорт протокола",
+            initialfile=initial_name,
+            defaultextension=".xlsx",
+            filetypes=(
+                ("Excel (*.xlsx)", "*.xlsx"),
+                ("PDF (*.pdf)", "*.pdf"),
+            ),
+            typevariable=selected_type,
+        )
+        if not selected_path:
+            return
+
+        extension = (
+            ".pdf"
+            if selected_type.get() == "PDF (*.pdf)"
+            else ".xlsx"
+        )
+        export_path = Path(selected_path)
+        if export_path.suffix.casefold() != extension:
+            export_path = export_path.with_suffix(extension)
+        try:
+            if extension == ".pdf":
+                export_path.write_bytes(
+                    self._create_protocol_pdf(snapshot)
+                )
+            else:
+                export_path.write_bytes(
+                    self._create_protocol_workbook(snapshot)
+                )
+        except (OSError, ValueError) as error:
+            messagebox.showerror(
+                "Не удалось экспортировать протокол",
+                str(error),
+                parent=self,
+            )
+            return
+        self._show_export_success(export_path)
+
+    def _export_contractors(self):
+        selected_type = tk.StringVar(self, value="Excel (*.xlsx)")
+        selected_path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Экспорт списка подрядчиков",
+            initialfile="Список подрядчиков",
+            defaultextension=".xlsx",
+            filetypes=(
+                ("Excel (*.xlsx)", "*.xlsx"),
+                ("PDF (*.pdf)", "*.pdf"),
+            ),
+            typevariable=selected_type,
+        )
+        if not selected_path:
+            return
+
+        records = self._get_contractor_export_records()
+        if not records:
+            messagebox.showinfo(
+                "Экспорт подрядчиков",
+                "Список подрядчиков пуст.",
+                parent=self,
+            )
+            return
+
+        extension = (
+            ".pdf"
+            if selected_type.get() == "PDF (*.pdf)"
+            else ".xlsx"
+        )
+        export_path = Path(selected_path)
+        if export_path.suffix.casefold() != extension:
+            export_path = export_path.with_suffix(extension)
+
+        try:
+            if extension == ".pdf":
+                export_path.write_bytes(self._create_contractors_pdf(records))
+            else:
+                export_path.write_bytes(
+                    self._create_contractors_workbook(records)
+                )
+        except (OSError, ValueError) as error:
+            messagebox.showerror(
+                "Не удалось экспортировать подрядчиков",
+                str(error),
+                parent=self,
+            )
+            return
+
+        self._show_export_success(export_path)
+
+    def _show_export_success(self, export_path):
+        dialog = tk.Toplevel(self)
+        dialog.title("Экспорт завершён")
+        dialog.configure(background=COLORS["window"])
+        dialog.resizable(False, False)
+        dialog.transient(self)
+
+        content = ttk.Frame(dialog, style="Surface.TFrame", padding=20)
+        content.pack(fill="both", expand=True)
+        ttk.Label(
+            content,
+            text="Экспорт завершён",
+            style="Section.TLabel",
+        ).pack(anchor="w", pady=(0, 10))
+        ttk.Label(
+            content,
+            text="Файл сохранён:",
+            style="EmptyText.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            content,
+            text=str(export_path),
+            style="EmptyText.TLabel",
+            wraplength=440,
+            justify="left",
+        ).pack(anchor="w", pady=(4, 16))
+
+        tk.Button(
+            content,
+            text="Готово",
+            command=dialog.destroy,
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        ).pack(anchor="e")
+        dialog.bind("<Return>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - dialog.winfo_width()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - dialog.winfo_height()) // 2
+        dialog.geometry(f"+{x}+{y}")
+        self._darken_system_title_bar(dialog)
+        dialog.grab_set()
+        dialog.wait_window()
+
     def _insert_contractor(self):
         with sqlite3.connect(DB_PATH) as connection:
             sort_order = connection.execute(
@@ -1984,12 +6366,12 @@ class FieldNoteApp(tk.Tk):
                 """
                 INSERT INTO contractors (
                     inn, organization_name, director_position,
-                    director_full_name, email, contract_number,
+                    director_full_name, director_basis, email, contract_number,
                     contract_date, contract_subject, legal_address,
                     sort_order, last_lookup_inn, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                ("", "", "", "", "", "", "", "", "", sort_order, "", ""),
+                ("", "", "", "", "", "", "", "", "", "", sort_order, "", ""),
             )
             return cursor.lastrowid
 
@@ -2003,10 +6385,12 @@ class FieldNoteApp(tk.Tk):
 
     def _update_contractor(self, contractor_id, field_name, value):
         allowed_fields = {
+            "is_our_organization": "is_our_organization",
             "inn": "inn",
             "organization_name": "organization_name",
             "director_position": "director_position",
             "director_full_name": "director_full_name",
+            "director_basis": "director_basis",
             "email": "email",
             "contract_number": "contract_number",
             "contract_date": "contract_date",
@@ -2024,13 +6408,565 @@ class FieldNoteApp(tk.Tk):
                 (value, contractor_id),
             )
 
+    def _set_contractor_our_organization(self, contractor_id, is_our_org):
+        self._update_contractor(
+            contractor_id,
+            "is_our_organization",
+            int(is_our_org),
+        )
+        self._render_contractor_rows()
+        self._refresh_protocol_organizations()
+
     def _remove_contractor(self, contractor_id):
         with sqlite3.connect(DB_PATH) as connection:
+            connection.execute(
+                "DELETE FROM contractor_responsible_persons WHERE contractor_id = ?",
+                (contractor_id,),
+            )
+            connection.execute(
+                "DELETE FROM contractor_contracts WHERE contractor_id = ?",
+                (contractor_id,),
+            )
             connection.execute(
                 "DELETE FROM contractors WHERE id = ?",
                 (contractor_id,),
             )
         self._render_contractor_rows()
+
+    def _add_contractor_responsible_person(self, contractor_id):
+        with sqlite3.connect(DB_PATH) as connection:
+            sort_order = connection.execute(
+                """
+                SELECT COALESCE(MAX(sort_order), -1) + 1
+                FROM contractor_responsible_persons
+                WHERE contractor_id = ?
+                """,
+                (contractor_id,),
+            ).fetchone()[0]
+            cursor = connection.execute(
+                """
+                INSERT INTO contractor_responsible_persons (
+                    contractor_id, position, full_name,
+                    authority_document, email, sort_order
+                ) VALUES (?, '', '', '', '', ?)
+                """,
+                (contractor_id, sort_order),
+            )
+            person_id = cursor.lastrowid
+        self._render_contractor_responsible_rows(contractor_id)
+        if person_id is not None:
+            self.after_idle(
+                lambda: self._focus_contractor_responsible_person(
+                    person_id
+                )
+            )
+
+    def _update_contractor_responsible_person(
+        self,
+        person_id,
+        field_name,
+        value,
+    ):
+        allowed_fields = {
+            "position": "position",
+            "full_name": "full_name",
+            "authority_document": "authority_document",
+            "email": "email",
+        }
+        column = allowed_fields.get(field_name)
+        if not column:
+            return
+        with sqlite3.connect(DB_PATH) as connection:
+            connection.execute(
+                f"""
+                UPDATE contractor_responsible_persons
+                SET {column} = ?
+                WHERE id = ?
+                """,
+                (value, person_id),
+            )
+
+    def _remove_contractor_responsible_person(
+        self,
+        contractor_id,
+        person_id,
+    ):
+        with sqlite3.connect(DB_PATH) as connection:
+            connection.execute(
+                """
+                DELETE FROM contractor_responsible_persons
+                WHERE id = ? AND contractor_id = ?
+                """,
+                (person_id, contractor_id),
+            )
+        self._render_contractor_responsible_rows(contractor_id)
+
+    def _render_contractor_responsible_rows(
+        self,
+        contractor_id,
+        person_rows=None,
+    ):
+        self._flush_pending_field_saves()
+        responsible_frame = getattr(
+            self,
+            "_contractor_responsible_frames",
+            {},
+        ).get(contractor_id)
+        if responsible_frame is None or not responsible_frame.winfo_exists():
+            return
+
+        contractor_row = responsible_frame.master
+        contractor_row.grid_remove()
+        if responsible_frame.winfo_manager() == "grid":
+            responsible_frame.grid_remove()
+        for widget in responsible_frame.winfo_children():
+            widget.destroy()
+
+        if person_rows is None:
+            with sqlite3.connect(DB_PATH) as connection:
+                person_rows = connection.execute(
+                    """
+                    SELECT id, contractor_id, position, full_name,
+                           authority_document, email
+                    FROM contractor_responsible_persons
+                    WHERE contractor_id = ?
+                    ORDER BY sort_order, id
+                    """,
+                    (contractor_id,),
+                ).fetchall()
+
+        column_widths = self._contractor_responsible_column_widths
+        if person_rows:
+            responsible_frame.grid()
+        for person_index, person_row in enumerate(person_rows):
+            (
+                person_id,
+                _contractor_id,
+                position,
+                full_name,
+                authority_document,
+                email,
+            ) = person_row
+            tk.Frame(
+                responsible_frame,
+                height=1,
+                background=COLORS["border"],
+            ).grid(
+                row=person_index * 2,
+                column=0,
+                sticky="ew",
+                pady=(5, 6),
+            )
+            person_line = ttk.Frame(
+                responsible_frame,
+                style="Surface.TFrame",
+            )
+            person_line.grid(
+                row=person_index * 2 + 1,
+                column=0,
+                sticky="ew",
+                pady=(0, 5),
+            )
+            for column, width in enumerate(column_widths):
+                person_line.grid_columnconfigure(
+                    column,
+                    minsize=width,
+                    weight=1,
+                )
+
+            position_entry = ttk.Entry(
+                person_line,
+                style="Dark.TEntry",
+                width=max(12, column_widths[0] // 9),
+            )
+            position_entry.grid(
+                row=0,
+                column=0,
+                sticky="ew",
+                padx=(0, 4),
+            )
+            position_entry.insert(0, position)
+
+            name_entry = ttk.Entry(
+                person_line,
+                style="Dark.TEntry",
+                width=max(12, column_widths[1] // 9),
+            )
+            name_entry.grid(
+                row=0,
+                column=1,
+                sticky="ew",
+                padx=(0, 4),
+            )
+            name_entry.insert(0, full_name)
+            setattr(
+                self,
+                f"_contractor_responsible_name_entry_{person_id}",
+                name_entry,
+            )
+
+            basis_cell = ttk.Frame(
+                person_line,
+                style="Surface.TFrame",
+            )
+            basis_cell.grid(
+                row=0,
+                column=2,
+                sticky="ew",
+                padx=(0, 4),
+            )
+            document_entry = ttk.Entry(
+                basis_cell,
+                style="Dark.TEntry",
+                width=max(8, column_widths[2] // 9 - 8),
+            )
+            document_entry.pack(side="left", fill="x", expand=True)
+            document_entry.insert(0, authority_document)
+            tk.Button(
+                basis_cell,
+                text="×",
+                command=lambda cid=contractor_id, pid=person_id:
+                self._remove_contractor_responsible_person(cid, pid),
+                background=COLORS["surface_alt"],
+                foreground="#FCA5A5",
+                activebackground=COLORS["border"],
+                activeforeground="#FECACA",
+                borderwidth=0,
+                relief="flat",
+                font=("Segoe UI", 9),
+                padx=3,
+                pady=5,
+                cursor="hand2",
+            ).pack(side="right", padx=(4, 0))
+
+            email_entry = ttk.Entry(
+                person_line,
+                style="Dark.TEntry",
+                width=max(12, column_widths[3] // 9),
+            )
+            email_entry.grid(
+                row=0,
+                column=3,
+                sticky="ew",
+                padx=(0, 4),
+            )
+            email_entry.insert(0, email)
+
+            for field_name, entry in (
+                ("position", position_entry),
+                ("full_name", name_entry),
+                ("authority_document", document_entry),
+                ("email", email_entry),
+            ):
+                def save_responsible_person(
+                    _event=None,
+                    current_field=field_name,
+                    widget=entry,
+                    pid=person_id,
+                ):
+                    value = self._get_widget_value(widget)
+                    if current_field == "email":
+                        widget.configure(
+                            foreground=(
+                                COLORS["text"]
+                                if self._validate_email(value)
+                                else "#FCA5A5"
+                            )
+                        )
+                    self._update_contractor_responsible_person(
+                        pid,
+                        current_field,
+                        value,
+                    )
+
+                entry.bind(
+                    "<KeyRelease>",
+                    lambda _event, widget=entry, save=save_responsible_person:
+                    self._schedule_field_save(widget, save),
+                )
+                entry.bind(
+                    "<FocusOut>",
+                    lambda _event, widget=entry, save=save_responsible_person:
+                    self._flush_field_save(widget, save),
+                    add="+",
+                )
+                self._bind_paste(
+                    entry,
+                    lambda widget, save=save_responsible_person:
+                    save(widget=widget),
+                )
+        contractor_row.grid()
+
+    def _render_contractor_contract_rows(
+        self,
+        contractor_id,
+        contract_rows=None,
+    ):
+        self._flush_pending_field_saves()
+        contract_frame = getattr(
+            self,
+            "_contractor_contract_frames",
+            {},
+        ).get(contractor_id)
+        if contract_frame is None or not contract_frame.winfo_exists():
+            return
+
+        contractor_row = contract_frame.master
+        contractor_row.grid_remove()
+        if contract_frame.winfo_manager() == "grid":
+            contract_frame.grid_remove()
+        for widget in contract_frame.winfo_children():
+            widget.destroy()
+
+        if contract_rows is None:
+            with sqlite3.connect(DB_PATH) as connection:
+                contract_rows = connection.execute(
+                    """
+                    SELECT id, contractor_id, contract_number,
+                           contract_date, contract_subject
+                    FROM contractor_contracts
+                    WHERE contractor_id = ?
+                    ORDER BY sort_order, id
+                    """,
+                    (contractor_id,),
+                ).fetchall()
+
+        column_widths = self._contractor_contract_column_widths
+        if contract_rows:
+            contract_frame.grid()
+        for contract_index, contract_row_data in enumerate(contract_rows):
+            (
+                contract_id,
+                _contractor_id,
+                contract_number,
+                contract_date,
+                contract_subject,
+            ) = contract_row_data
+            tk.Frame(
+                contract_frame,
+                height=1,
+                background=COLORS["border"],
+            ).grid(
+                row=contract_index * 2,
+                column=0,
+                sticky="ew",
+                pady=(5, 6),
+            )
+            contract_line = ttk.Frame(
+                contract_frame,
+                style="Surface.TFrame",
+            )
+            contract_line.grid(
+                row=contract_index * 2 + 1,
+                column=0,
+                sticky="ew",
+                pady=(0, 5),
+            )
+            for column, width in enumerate(column_widths):
+                contract_line.grid_columnconfigure(
+                    column,
+                    minsize=width,
+                    weight=1,
+                )
+
+            number_cell = ttk.Frame(
+                contract_line,
+                style="Surface.TFrame",
+            )
+            number_cell.grid(
+                row=0,
+                column=0,
+                sticky="ew",
+                padx=(0, 4),
+            )
+            number_entry = ttk.Entry(
+                number_cell,
+                style="Dark.TEntry",
+                width=max(8, column_widths[0] // 9 - 8),
+            )
+            number_entry.pack(side="left", fill="x", expand=True)
+            number_entry.insert(0, contract_number)
+            setattr(
+                self,
+                f"_contractor_contract_number_entry_{contract_id}",
+                number_entry,
+            )
+            tk.Button(
+                number_cell,
+                text="×",
+                command=lambda cid=contractor_id, contract_id=contract_id:
+                self._remove_contractor_contract(cid, contract_id),
+                background=COLORS["surface_alt"],
+                foreground="#FCA5A5",
+                activebackground=COLORS["border"],
+                activeforeground="#FECACA",
+                borderwidth=0,
+                relief="flat",
+                font=("Segoe UI", 9),
+                padx=3,
+                pady=5,
+                cursor="hand2",
+            ).pack(side="right", padx=(4, 0))
+
+            date_field = ttk.Frame(contract_line, style="Surface.TFrame")
+            date_field.grid(
+                row=0,
+                column=1,
+                sticky="ew",
+                padx=(0, 4),
+            )
+            date_entry = ttk.Entry(
+                date_field,
+                style="Dark.TEntry",
+                width=max(8, column_widths[1] // 9),
+            )
+            date_entry.pack(side="left", fill="x", expand=True)
+            self._bind_date_picker(date_entry)
+            self._prepare_contract_date_entry(date_entry, contract_date)
+            subject_entry = ttk.Entry(
+                contract_line,
+                style="Dark.TEntry",
+                width=max(8, column_widths[2] // 9),
+            )
+            subject_entry.grid(
+                row=0,
+                column=2,
+                sticky="ew",
+                padx=(0, 4),
+            )
+            subject_entry.insert(0, contract_subject)
+
+            for field_name, entry in (
+                ("contract_number", number_entry),
+                ("contract_date", date_entry),
+                ("contract_subject", subject_entry),
+            ):
+                def save_contractor_contract(
+                    _event=None,
+                    current_field=field_name,
+                    widget=entry,
+                    current_id=contract_id,
+                ):
+                    raw_value = self._get_widget_value(widget)
+                    is_date_placeholder = (
+                        current_field == "contract_date"
+                        and raw_value == CONTRACT_DATE_PLACEHOLDER
+                    )
+                    value = "" if is_date_placeholder else raw_value
+                    if current_field == "contract_date":
+                        widget.configure(
+                            foreground=(
+                                COLORS["muted"]
+                                if is_date_placeholder
+                                else (
+                                    COLORS["text"]
+                                    if self._validate_contract_date(value)
+                                    else "#FCA5A5"
+                                )
+                            )
+                        )
+                    if current_field == "contract_number":
+                        self._expand_contract_number_column(value)
+                    self._update_contractor_contract(
+                        current_id,
+                        current_field,
+                        value,
+                    )
+
+                entry.bind(
+                    "<KeyRelease>",
+                    lambda _event, widget=entry, save=save_contractor_contract:
+                    self._schedule_field_save(widget, save),
+                )
+                entry.bind(
+                    "<FocusOut>",
+                    lambda _event, widget=entry, save=save_contractor_contract:
+                    self._flush_field_save(widget, save),
+                    add="+",
+                )
+                self._bind_paste(
+                    entry,
+                    lambda widget, save=save_contractor_contract:
+                    save(widget=widget),
+                )
+        contractor_row.grid()
+
+    def _focus_contractor_responsible_person(self, person_id):
+        widget = getattr(
+            self,
+            f"_contractor_responsible_name_entry_{person_id}",
+            None,
+        )
+        if widget and widget.winfo_exists():
+            widget.focus_set()
+
+    @staticmethod
+    def _contractor_sort_key(row):
+        name = row[2].strip().casefold()
+        return (
+            tuple(
+                (ord("е"), 1) if character == "ё"
+                else (ord(character), 0)
+                for character in name
+            ),
+            row[0],
+        )
+
+    @staticmethod
+    def _normalize_contractor_leadership(
+        organization_name,
+        director_position,
+        director_full_name,
+        director_basis,
+    ):
+        individual_entrepreneur = re.match(
+            r"\s*ИП(?:\s+|$)",
+            organization_name,
+            flags=re.IGNORECASE,
+        )
+        if individual_entrepreneur:
+            director_position = "Индивидуальный предприниматель"
+            director_full_name = organization_name[
+                individual_entrepreneur.end():
+            ].strip()
+            director_basis = "Лист записи ЕГРИП"
+        elif "директор" in director_position.casefold():
+            director_basis = "Устав"
+        return director_position, director_full_name, director_basis
+
+    def _apply_contractor_leadership_rules(self, contractor_id, entries):
+        fields = (
+            "organization_name",
+            "director_position",
+            "director_full_name",
+            "director_basis",
+        )
+        values = {
+            field_name: self._get_widget_value(entries[field_name])
+            for field_name in fields
+        }
+        normalized = self._normalize_contractor_leadership(
+            values["organization_name"],
+            values["director_position"],
+            values["director_full_name"],
+            values["director_basis"],
+        )
+        for field_name, value in zip(fields[1:], normalized):
+            entry = entries[field_name]
+            if self._get_widget_value(entry) == value:
+                continue
+            entry.delete(0, tk.END)
+            entry.insert(0, value)
+            self._update_contractor(contractor_id, field_name, value)
+
+    def _focus_contractor_contract(self, contract_id):
+        widget = getattr(
+            self,
+            f"_contractor_contract_number_entry_{contract_id}",
+            None,
+        )
+        if widget and widget.winfo_exists():
+            widget.focus_set()
 
     def _focus_contractor_inn(self, contractor_id):
         widget = getattr(
@@ -2045,14 +6981,46 @@ class FieldNoteApp(tk.Tk):
     def _validate_contractor_inn_input(value):
         return len(value) <= 12 and all("0" <= digit <= "9" for digit in value)
 
+    def _prepare_contract_date_entry(self, entry, value):
+        if value:
+            entry.insert(0, value)
+        else:
+            entry.insert(0, CONTRACT_DATE_PLACEHOLDER)
+            entry.configure(foreground=COLORS["muted"])
+        entry.bind(
+            "<FocusIn>",
+            self._clear_contract_date_placeholder,
+            add="+",
+        )
+        entry.bind(
+            "<FocusOut>",
+            self._restore_contract_date_placeholder,
+            add="+",
+        )
+
+    @staticmethod
+    def _clear_contract_date_placeholder(event):
+        entry = event.widget
+        if entry.get() == CONTRACT_DATE_PLACEHOLDER:
+            entry.delete(0, "end")
+            entry.configure(foreground=COLORS["text"])
+
+    @staticmethod
+    def _restore_contract_date_placeholder(event):
+        entry = event.widget
+        if not entry.get():
+            entry.insert(0, CONTRACT_DATE_PLACEHOLDER)
+            entry.configure(foreground=COLORS["muted"])
+
     @staticmethod
     def _validate_contract_date(value):
         if not value:
             return True
-        if not re.fullmatch(r"\d{2}\.\d{2}\.\d{4}", value):
+        if not re.fullmatch(r"\d{2}[./]\d{2}[./]\d{4}", value):
             return False
+        date_format = "%d/%m/%Y" if "/" in value else "%d.%m.%Y"
         try:
-            datetime.strptime(value, "%d.%m.%Y")
+            datetime.strptime(value, date_format)
             return True
         except ValueError:
             return False
@@ -2113,13 +7081,10 @@ class FieldNoteApp(tk.Tk):
 
     def _refresh_all_contractors(self):
         with sqlite3.connect(DB_PATH) as connection:
-            contractor_ids = [
-                row[0]
-                for row in connection.execute(
-                    "SELECT id FROM contractors ORDER BY sort_order, id"
-                ).fetchall()
-            ]
-        if not contractor_ids:
+            contractors = connection.execute(
+                "SELECT id, inn FROM contractors ORDER BY sort_order, id"
+            ).fetchall()
+        if not contractors:
             messagebox.showinfo(
                 "Обновление подрядчиков",
                 "Список подрядчиков пуст.",
@@ -2127,50 +7092,50 @@ class FieldNoteApp(tk.Tk):
             )
             return
 
-        refreshed = 0
-        for contractor_id in contractor_ids:
-            with sqlite3.connect(DB_PATH) as connection:
-                inn = connection.execute(
-                    "SELECT inn FROM contractors WHERE id = ?",
-                    (contractor_id,),
-                ).fetchone()
-            if inn and _is_valid_inn(inn[0].strip()):
+        started = 0
+        for contractor_id, inn in contractors:
+            if _is_valid_inn(inn.strip()):
                 if self._lookup_contractor(contractor_id, force=True):
-                    refreshed += 1
+                    started += 1
 
-        if refreshed:
+        if started:
             messagebox.showinfo(
                 "Обновление подрядчиков",
-                f"Обновлены данные подрядчиков: {refreshed}.",
+                f"Запущено обновление данных подрядчиков: {started}.",
                 parent=self,
             )
 
     def _lookup_contractor(self, contractor_id, force=False):
+        if self._closing:
+            return False
         with sqlite3.connect(DB_PATH) as connection:
             contractor = connection.execute(
                 """
-                SELECT inn, last_lookup_inn
+                SELECT inn, last_lookup_inn, director_basis
                 FROM contractors
                 WHERE id = ?
                 """,
                 (contractor_id,),
             ).fetchone()
         if not contractor:
-            return
+            return False
 
-        inn, last_lookup_inn = contractor
+        inn, last_lookup_inn, _current_director_basis = contractor
         inn = inn.strip()
         if not inn:
-            return
+            return False
         if not _is_valid_inn(inn):
             messagebox.showwarning(
                 "Проверка ИНН",
                 "Введите корректный ИНН подрядчика из 10 или 12 цифр.",
                 parent=self,
             )
-            return
+            return False
         if not force and last_lookup_inn == inn:
-            return
+            return False
+        lookup_key = (contractor_id, inn)
+        if lookup_key in self._contractor_lookup_in_progress:
+            return False
 
         try:
             api_key = self._load_api_key()
@@ -2180,14 +7145,14 @@ class FieldNoteApp(tk.Tk):
                 str(exception),
                 parent=self,
             )
-            return
+            return False
         if not api_key:
             messagebox.showwarning(
                 "Отсутствует API Dadata",
                 "API Dadata не настроен. Реквизиты подрядчика можно заполнить вручную.",
                 parent=self,
             )
-            return
+            return False
 
         payload = json.dumps({"query": inn}).encode("utf-8")
         api_request = request.Request(
@@ -2200,26 +7165,64 @@ class FieldNoteApp(tk.Tk):
             },
             method="POST",
         )
-        try:
-            with request.urlopen(api_request, timeout=10) as response:
-                result = json.loads(response.read().decode("utf-8"))
-        except error.HTTPError as exception:
+        entries = self._contractor_field_entries.get(contractor_id, {})
+        initial_values = {
+            field_name: self._get_widget_value(entry)
+            for field_name, entry in entries.items()
+        }
+        self._contractor_lookup_in_progress.add(lookup_key)
+        self._run_in_background(
+            lambda: _fetch_dadata_response(api_request),
+            lambda result: self._on_contractor_lookup_complete(
+                contractor_id,
+                inn,
+                initial_values,
+                result,
+            ),
+        )
+        return True
+
+    def _on_contractor_lookup_complete(
+        self,
+        contractor_id,
+        inn,
+        initial_values,
+        response,
+    ):
+        self._contractor_lookup_in_progress.discard((contractor_id, inn))
+        entries = self._contractor_field_entries.get(contractor_id, {})
+        inn_entry = entries.get("inn")
+        if (
+            inn_entry
+            and inn_entry.winfo_exists()
+            and self._get_widget_value(inn_entry).strip() != inn
+        ):
+            return
+
+        with sqlite3.connect(DB_PATH) as connection:
+            contractor = connection.execute(
+                """
+                SELECT inn, director_basis
+                FROM contractors
+                WHERE id = ?
+                """,
+                (contractor_id,),
+            ).fetchone()
+        if not contractor or contractor[0].strip() != inn:
+            return
+
+        status, result = response
+        if status == "http_error":
             messagebox.showerror(
                 "Ошибка Dadata",
-                f"Сервис вернул HTTP {exception.code}: {exception.reason}",
+                result,
                 parent=self,
             )
             return
-        except (
-            error.URLError,
-            TimeoutError,
-            OSError,
-            UnicodeDecodeError,
-            ValueError,
-        ) as exception:
+        if status == "request_error":
             messagebox.showerror(
                 "Не удалось обновить данные подрядчика",
-                str(exception),
+                result,
                 parent=self,
             )
             return
@@ -2252,37 +7255,177 @@ class FieldNoteApp(tk.Tk):
                 "%d.%m.%Y %H:%M"
             ),
         }
+        (
+            values["director_position"],
+            values["director_full_name"],
+            values["director_basis"],
+        ) = self._normalize_contractor_leadership(
+            values["organization_name"],
+            values["director_position"],
+            values["director_full_name"],
+            management_data.get("basis") or contractor[1],
+        )
+        updated_fields = {}
+        visible_fields = {}
+        for field_name, value in values.items():
+            entry = entries.get(field_name)
+            if entry:
+                if self._get_widget_value(entry) != initial_values[field_name]:
+                    continue
+                visible_fields[field_name] = (entry, value)
+            updated_fields[field_name] = value
+
         with sqlite3.connect(DB_PATH) as connection:
-            for column in (
-                "organization_name",
-                "director_position",
-                "director_full_name",
-                "legal_address",
-                "last_lookup_inn",
-                "updated_at",
-            ):
+            for column, value in updated_fields.items():
                 connection.execute(
                     f"UPDATE contractors SET {column} = ? WHERE id = ?",
-                    (values[column], contractor_id),
+                    (value, contractor_id),
                 )
-        self._render_contractor_rows()
-        return True
+
+        for field_name, (entry, value) in visible_fields.items():
+            self._cancel_field_save(entry)
+            entry.delete(0, tk.END)
+            entry.insert(0, value)
+
+    def _add_contractor_contract(self, contractor_id):
+        with sqlite3.connect(DB_PATH) as connection:
+            sort_order = connection.execute(
+                """
+                SELECT COALESCE(MAX(sort_order), -1) + 1
+                FROM contractor_contracts
+                WHERE contractor_id = ?
+                """,
+                (contractor_id,),
+            ).fetchone()[0]
+            cursor = connection.execute(
+                """
+                INSERT INTO contractor_contracts (
+                    contractor_id, contract_number, contract_date,
+                    contract_subject, sort_order
+                ) VALUES (?, '', '', '', ?)
+                """,
+                (contractor_id, sort_order),
+            )
+            contract_id = cursor.lastrowid
+        self._render_contractor_contract_rows(contractor_id)
+        if contract_id is not None:
+            self.after_idle(
+                lambda: self._focus_contractor_contract(contract_id)
+            )
+
+    def _update_contractor_contract(
+        self,
+        contract_id,
+        field_name,
+        value,
+    ):
+        allowed_fields = {
+            "contract_number": "contract_number",
+            "contract_date": "contract_date",
+            "contract_subject": "contract_subject",
+        }
+        column = allowed_fields.get(field_name)
+        if not column:
+            return
+        with sqlite3.connect(DB_PATH) as connection:
+            connection.execute(
+                f"""
+                UPDATE contractor_contracts
+                SET {column} = ?
+                WHERE id = ?
+                """,
+                (value, contract_id),
+            )
+
+    def _remove_contractor_contract(self, contractor_id, contract_id):
+        with sqlite3.connect(DB_PATH) as connection:
+            connection.execute(
+                """
+                DELETE FROM contractor_contracts
+                WHERE id = ? AND contractor_id = ?
+                """,
+                (contract_id, contractor_id),
+            )
+        self._render_contractor_contract_rows(contractor_id)
 
     def _render_contractor_rows(self):
+        self._flush_pending_field_saves()
         for widget in self.contractors_rows.winfo_children():
             widget.destroy()
+        for widget in self.contractors_header_canvas.winfo_children():
+            widget.destroy()
+        for item in self.contractors_header_canvas.find_all():
+            self.contractors_header_canvas.delete(item)
+        self.contractors_header_canvas.configure(
+            height=0,
+            scrollregion=(0, 0, 0, 0),
+        )
+        self._contractor_responsible_frames = {}
+        self._contractor_contract_frames = {}
+        self._contractor_field_entries = {}
 
         with sqlite3.connect(DB_PATH) as connection:
             rows = connection.execute(
                 """
                 SELECT id, inn, organization_name, director_position,
-                       director_full_name, email, contract_number,
+                       director_full_name, director_basis, email, contract_number,
                        contract_date, contract_subject, legal_address,
-                       last_lookup_inn, updated_at
+                       last_lookup_inn, updated_at, is_our_organization
                 FROM contractors
-                ORDER BY sort_order, id
+                ORDER BY id
                 """
             ).fetchall()
+            responsible_person_rows = connection.execute(
+                """
+                SELECT id, contractor_id, position, full_name,
+                       authority_document, email
+                FROM contractor_responsible_persons
+                ORDER BY contractor_id, sort_order, id
+                """
+            ).fetchall()
+            contract_rows = connection.execute(
+                """
+                SELECT id, contractor_id, contract_number, contract_date,
+                       contract_subject
+                FROM contractor_contracts
+                ORDER BY contractor_id, sort_order, id
+                """
+            ).fetchall()
+
+        rows.sort(key=self._contractor_sort_key)
+        leadership_updates = []
+        for index, row in enumerate(rows):
+            position, full_name, basis = self._normalize_contractor_leadership(
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+            )
+            if (position, full_name, basis) == row[3:6]:
+                continue
+            rows[index] = row[:3] + (position, full_name, basis) + row[6:]
+            leadership_updates.append((position, full_name, basis, row[0]))
+        if leadership_updates:
+            with sqlite3.connect(DB_PATH) as connection:
+                connection.executemany(
+                    """
+                    UPDATE contractors
+                    SET director_position = ?, director_full_name = ?,
+                        director_basis = ?
+                    WHERE id = ?
+                    """,
+                    leadership_updates,
+                )
+        responsible_people = {}
+        for person_row in responsible_person_rows:
+            responsible_people.setdefault(person_row[1], []).append(
+                person_row
+            )
+        contracts_by_contractor = {}
+        for contract_row in contract_rows:
+            contracts_by_contractor.setdefault(contract_row[1], []).append(
+                contract_row
+            )
 
         if not rows:
             empty = ttk.Frame(self.contractors_rows, style="Surface.TFrame")
@@ -2299,34 +7442,85 @@ class FieldNoteApp(tk.Tk):
             ).pack()
             return
 
-        headers = (
+        headers = [
+            ("?", 40),
             ("ИНН", 140),
             ("Наименование организации", 260),
-            ("Должность руководителя", 180),
-            ("ФИО руководителя", 220),
+            ("Должность", 180),
+            ("ФИО", 220),
+            ("Основание", 220),
             ("Email", 180),
             ("Номер договора", 150),
             ("Дата договора", 130),
             ("Предмет договора (кратко)", 220),
             ("Юридический адрес", 260),
+        ]
+        contract_number_values = [row[7] for row in rows]
+        contract_number_values.extend(
+            contract_row[2] for contract_row in contract_rows
         )
-        header_row = ttk.Frame(self.contractors_rows, style="Surface.TFrame")
-        header_row.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        contract_number_font = tkfont.Font(self, font=("Segoe UI", 10))
+        headers[7] = (
+            headers[7][0],
+            max(
+                headers[7][1],
+                max(
+                    (
+                        contract_number_font.measure(value) + 56
+                        for value in contract_number_values
+                    ),
+                    default=headers[7][1],
+                ),
+            ),
+        )
+        self._contractor_responsible_column_widths = tuple(
+            width for _header, width in headers[3:7]
+        )
+        self._contractor_contract_column_widths = tuple(
+            width for _header, width in headers[7:10]
+        )
+        header_row = ttk.Frame(
+            self.contractors_header_canvas,
+            style="Surface.TFrame",
+        )
+        self.contractors_header_row = header_row
+        self.contractors_header_canvas.create_window(
+            (0, 0),
+            window=header_row,
+            anchor="nw",
+        )
+        self.contractors_header_canvas.configure(height=40)
         for column, (text, width) in enumerate(headers):
             header_row.grid_columnconfigure(column, minsize=width)
-            tk.Label(
-                header_row,
-                text=text,
-                width=max(16, width // 9),
-                background=COLORS["surface_alt"],
-                foreground=COLORS["text"],
-                font=("Segoe UI", 9, "bold"),
-                padx=8,
-                pady=7,
-                anchor="w",
-                wraplength=width - 16,
-                justify="left",
-            ).grid(row=0, column=column, sticky="ew", padx=(0, 4))
+            if column == 0:
+                FieldHint(
+                    header_row,
+                    text=text,
+                    hint="Наша организация",
+                    width=1,
+                    background=COLORS["surface_alt"],
+                    foreground=COLORS["text"],
+                    font=("Segoe UI", 9, "bold"),
+                    padx=8,
+                    pady=7,
+                    anchor="center",
+                    cursor="question_arrow",
+                ).grid(row=0, column=column, sticky="ew", padx=(0, 4))
+            else:
+                tk.Label(
+                    header_row,
+                    text=text,
+                    width=1,
+                    background=COLORS["surface_alt"],
+                    foreground=COLORS["text"],
+                    font=("Segoe UI", 9, "bold"),
+                    padx=8,
+                    pady=7,
+                    anchor="w",
+                    wraplength=width - 16,
+                    justify="left",
+                ).grid(row=0, column=column, sticky="ew", padx=(0, 4))
+        header_row.grid_columnconfigure(len(headers), minsize=80)
 
         for row_index, row in enumerate(rows, start=1):
             (
@@ -2335,6 +7529,7 @@ class FieldNoteApp(tk.Tk):
                 organization_name,
                 director_position,
                 director_full_name,
+                director_basis,
                 email,
                 contract_number,
                 contract_date,
@@ -2342,6 +7537,7 @@ class FieldNoteApp(tk.Tk):
                 legal_address,
                 last_lookup_inn,
                 updated_at,
+                is_our_organization,
             ) = row
 
             contractor_row = ttk.Frame(
@@ -2354,12 +7550,37 @@ class FieldNoteApp(tk.Tk):
                 sticky="ew",
                 pady=(0, 8),
             )
+            for column, (_header, width) in enumerate(headers):
+                contractor_row.grid_columnconfigure(
+                    column,
+                    minsize=width,
+                )
+
+            our_organization_var = tk.BooleanVar(
+                value=bool(is_our_organization),
+            )
+            tk.Checkbutton(
+                contractor_row,
+                variable=our_organization_var,
+                command=lambda cid=contractor_id, value=our_organization_var:
+                self._set_contractor_our_organization(
+                    cid,
+                    value.get(),
+                ),
+                background=COLORS["surface"],
+                foreground=COLORS["text"],
+                activebackground=COLORS["surface"],
+                activeforeground=COLORS["text"],
+                selectcolor=COLORS["surface_alt"],
+                cursor="hand2",
+            ).grid(row=0, column=0, sticky="w", padx=4)
 
             values = (
                 inn,
                 organization_name,
                 director_position,
                 director_full_name,
+                director_basis,
                 email,
                 contract_number,
                 contract_date,
@@ -2371,22 +7592,99 @@ class FieldNoteApp(tk.Tk):
                 "organization_name",
                 "director_position",
                 "director_full_name",
+                "director_basis",
                 "email",
                 "contract_number",
                 "contract_date",
                 "contract_subject",
                 "legal_address",
             )
-            entries = []
+            entry_columns = tuple(range(1, len(fields) + 1))
+            entries = {}
 
-            for column, ((field_name, value), (_header, width)) in enumerate(
-                zip(zip(fields, values), headers)
+            for (field_name, value), column in zip(
+                zip(fields, values),
+                entry_columns,
             ):
-                entry = ttk.Entry(
-                    contractor_row,
-                    style="Dark.TEntry",
-                    width=max(12, width // 9),
-                )
+                if is_our_organization and field_name in {
+                    "contract_number",
+                    "contract_date",
+                    "contract_subject",
+                }:
+                    continue
+                width = headers[column][1]
+                if field_name in ("director_position", "contract_number"):
+                    input_cell = ttk.Frame(
+                        contractor_row,
+                        style="Surface.TFrame",
+                    )
+                    input_cell.grid(
+                        row=0,
+                        column=column,
+                        sticky="ew",
+                        padx=(0, 4),
+                    )
+                    entry = ttk.Entry(
+                        input_cell,
+                        style="Dark.TEntry",
+                        width=max(8, width // 9 - 4),
+                    )
+                    entry.pack(side="left", fill="x", expand=True)
+                    if field_name == "director_position":
+                        add_command = (
+                            lambda cid=contractor_id:
+                            self._add_contractor_responsible_person(cid)
+                        )
+                    else:
+                        add_command = (
+                            lambda cid=contractor_id:
+                            self._add_contractor_contract(cid)
+                        )
+                    tk.Button(
+                        input_cell,
+                        text="+",
+                        command=add_command,
+                        background=COLORS["surface_alt"],
+                        foreground=COLORS["text"],
+                        activebackground=COLORS["border"],
+                        activeforeground=COLORS["text"],
+                        borderwidth=0,
+                        relief="flat",
+                        font=("Segoe UI", 10, "bold"),
+                        padx=4,
+                        pady=4,
+                        cursor="hand2",
+                    ).pack(side="right", padx=(4, 0))
+                elif field_name == "contract_date":
+                    input_cell = ttk.Frame(
+                        contractor_row,
+                        style="Surface.TFrame",
+                    )
+                    input_cell.grid(
+                        row=0,
+                        column=column,
+                        sticky="ew",
+                        padx=(0, 4),
+                    )
+                    entry = ttk.Entry(
+                        input_cell,
+                        style="Dark.TEntry",
+                        width=max(8, width // 9),
+                    )
+                    entry.pack(side="left", fill="x", expand=True)
+                    self._bind_date_picker(entry)
+                else:
+                    entry = ttk.Entry(
+                        contractor_row,
+                        style="Dark.TEntry",
+                        width=max(12, width // 9),
+                    )
+                    entry.grid(
+                        row=0,
+                        column=column,
+                        sticky="ew",
+                        padx=(0, 4),
+                    )
                 if field_name == "inn":
                     entry.configure(
                         validate="key",
@@ -2403,15 +7701,49 @@ class FieldNoteApp(tk.Tk):
                         entry,
                     )
 
-                entry.grid(
-                    row=0,
-                    column=column,
-                    sticky="ew",
-                    padx=(0, 4),
+                if field_name == "contract_date":
+                    self._prepare_contract_date_entry(entry, value)
+                else:
+                    entry.insert(0, value)
+                entries[field_name] = entry
+
+            responsible_frame = ttk.Frame(
+                contractor_row,
+                style="Surface.TFrame",
+            )
+            responsible_frame.grid(
+                row=1,
+                column=3,
+                columnspan=4,
+                sticky="ew",
+            )
+            responsible_frame.grid_columnconfigure(0, weight=1)
+            self._contractor_responsible_frames[contractor_id] = (
+                responsible_frame
+            )
+            self._render_contractor_responsible_rows(
+                contractor_id,
+                responsible_people.get(contractor_id, []),
+            )
+            if not is_our_organization:
+                contract_frame = ttk.Frame(
+                    contractor_row,
+                    style="Surface.TFrame",
                 )
-                contractor_row.grid_columnconfigure(column, minsize=width)
-                entry.insert(0, value)
-                entries.append(entry)
+                contract_frame.grid(
+                    row=1,
+                    column=7,
+                    columnspan=3,
+                    sticky="ew",
+                )
+                contract_frame.grid_columnconfigure(0, weight=1)
+                self._contractor_contract_frames[contractor_id] = (
+                    contract_frame
+                )
+                self._render_contractor_contract_rows(
+                    contractor_id,
+                    contracts_by_contractor.get(contractor_id, []),
+                )
 
             remove = tk.Button(
                 contractor_row,
@@ -2428,16 +7760,25 @@ class FieldNoteApp(tk.Tk):
                 pady=5,
                 cursor="hand2",
             )
-            remove.grid(row=0, column=9)
+            remove.grid(row=0, column=11)
+            contractor_row.grid_columnconfigure(11, minsize=80)
 
-            for field_name, entry in zip(fields, entries):
+            field_entries = entries
+            self._contractor_field_entries[contractor_id] = field_entries
+            for field_name, entry in entries.items():
                 def save_contractor(
                     _event=None,
                     current_field=field_name,
                     widget=entry,
                     cid=contractor_id,
+                    contractor_entries=field_entries,
                 ):
-                    value = self._get_widget_value(widget)
+                    raw_value = self._get_widget_value(widget)
+                    is_date_placeholder = (
+                        current_field == "contract_date"
+                        and raw_value == CONTRACT_DATE_PLACEHOLDER
+                    )
+                    value = "" if is_date_placeholder else raw_value
                     if current_field == "inn":
                         if value and not _is_valid_inn(value):
                             widget.configure(foreground="#FCA5A5")
@@ -2452,15 +7793,38 @@ class FieldNoteApp(tk.Tk):
                             widget.configure(foreground="#FCA5A5")
                         else:
                             widget.configure(foreground=COLORS["text"])
+                    if current_field == "contract_number":
+                        self._expand_contract_number_column(value)
                     if current_field == "contract_date":
-                        if value and not self._validate_contract_date(value):
+                        if is_date_placeholder:
+                            widget.configure(foreground=COLORS["muted"])
+                        elif value and not self._validate_contract_date(value):
                             widget.configure(foreground="#FCA5A5")
                         else:
                             widget.configure(foreground=COLORS["text"])
                     self._update_contractor(cid, current_field, value)
+                    if current_field in {
+                        "organization_name",
+                        "director_position",
+                        "director_full_name",
+                        "director_basis",
+                    }:
+                        self._apply_contractor_leadership_rules(
+                            cid,
+                            contractor_entries,
+                        )
 
-                entry.bind("<KeyRelease>", save_contractor)
-                entry.bind("<FocusOut>", save_contractor, add="+")
+                entry.bind(
+                    "<KeyRelease>",
+                    lambda _event, widget=entry, save=save_contractor:
+                    self._schedule_field_save(widget, save),
+                )
+                entry.bind(
+                    "<FocusOut>",
+                    lambda _event, widget=entry, save=save_contractor:
+                    self._flush_field_save(widget, save),
+                    add="+",
+                )
                 self._bind_paste(
                     entry,
                     lambda widget, save=save_contractor:
