@@ -32,7 +32,6 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import (
     HRFlowable,
-    KeepTogether,
     PageBreak,
     Paragraph,
     SimpleDocTemplate,
@@ -58,6 +57,98 @@ def _is_valid_date_input(value):
         r"\d{0,2}(?:([./])\d{0,2}(?:\1\d{0,4})?)?",
         value,
     ) is not None
+
+
+def _parse_analytics_date(value):
+    for date_format in ("%d.%m.%Y", "%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(str(value or "").strip(), date_format).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _analytics_protocols_for_period(
+    protocols,
+    period,
+    today,
+    start_date=None,
+    end_date=None,
+):
+    if period == "По последнему протоколу":
+        selected = (
+            [
+                max(
+                    protocols,
+                    key=lambda item: (
+                        item["parsed_date"] or datetime.min.date(),
+                        item["id"],
+                    ),
+                )
+            ]
+            if protocols
+            else []
+        )
+        description = (
+            "По последнему протоколу"
+            if not selected
+            else (
+                "По последнему протоколу №"
+                f'{selected[0]["number"]} от {selected[0]["date"]}'
+            )
+        )
+    elif period == "За последний год":
+        year_ago = today.year - 1
+        start_date = today.replace(
+            year=year_ago,
+            day=min(today.day, calendar.monthrange(year_ago, today.month)[1]),
+        )
+        selected = [
+            item
+            for item in protocols
+            if item["parsed_date"] is not None
+            and start_date <= item["parsed_date"] <= today
+        ]
+        description = (
+            f"За последний год · {start_date:%d.%m.%Y} — "
+            f"{today:%d.%m.%Y}"
+        )
+    elif period == "С начала года":
+        start_date = today.replace(month=1, day=1)
+        selected = [
+            item
+            for item in protocols
+            if item["parsed_date"] is not None
+            and start_date <= item["parsed_date"] <= today
+        ]
+        description = (
+            f"С начала года · {start_date:%d.%m.%Y} — "
+            f"{today:%d.%m.%Y}"
+        )
+    elif period == "За выбранный период":
+        if start_date is None or end_date is None or start_date > end_date:
+            raise ValueError(
+                "Укажите обе корректные даты в формате ДД.ММ.ГГГГ "
+                "и проверьте, что начальная дата не позже конечной."
+            )
+        selected = [
+            item
+            for item in protocols
+            if item["parsed_date"] is not None
+            and start_date <= item["parsed_date"] <= end_date
+        ]
+        description = (
+            f"За период · {start_date:%d.%m.%Y} — "
+            f"{end_date:%d.%m.%Y}"
+        )
+    elif period == "За все время":
+        selected = protocols
+        description = "За все время"
+    else:
+        raise ValueError("Выбран неизвестный период аналитики.")
+    return selected, description
+
+
 CONTRACTOR_EXPORT_HEADERS = (
     "ИНН",
     "Наименование организации",
@@ -92,6 +183,7 @@ PROTOCOL_APPENDIX_TABLE_HEADERS = (
 )
 PROTOCOL_BASIS_TABLE_WIDTHS = (6, 30, 35, 13, 16)
 PROTOCOL_TASK_TABLE_WIDTHS = (7, 36, 40, 17)
+PROTOCOL_APPENDIX_ALL_CONTRACTORS_WIDTHS = (7, 43, 27, 23)
 PROTOCOL_WORKBOOK_COLUMN_COUNT = 100
 PROTOCOL_WORKBOOK_WIDE_COLUMN_COUNT = 18
 
@@ -232,7 +324,7 @@ def _protocol_analytics_data(snapshot, settings=None, contractors=None):
         category = (
             "Исполнительная документация"
             if re.search(
-                r"\bИД\b|исполнительная документация",
+                r"\bИД\b|\bисполнительн\w*\s+документац\w*",
                 content,
                 flags=re.IGNORECASE,
             )
@@ -381,11 +473,15 @@ def _protocol_analytics_data(snapshot, settings=None, contractors=None):
     status_rows.extend(
         sorted(status_counts.items(), key=lambda item: item[0].casefold())
     )
+    status_rows.sort(key=lambda row: row[1], reverse=True)
     fine_rows = []
     total_fines = Decimal("0")
     for organization, metrics in sorted(
         fine_metrics.items(),
-        key=lambda item: item[0].casefold(),
+        key=lambda item: (
+            -(item[1]["absence_fine"] + item[1]["task_fine"]),
+            item[0].casefold(),
+        ),
     ):
         total = metrics["absence_fine"] + metrics["task_fine"]
         total_fines += total
@@ -490,6 +586,18 @@ def _protocol_acknowledgment_parts(acknowledgment):
         if name:
             signatory_names.append(name)
         if authority:
+            if re.match(
+                r"^Действующий на основании приказ(?:а)?(?=\s|№|$)",
+                authority,
+                flags=re.IGNORECASE,
+            ):
+                authority = re.sub(
+                    r"^Действующий на основании приказ(?:а)?(?=\s|№|$)",
+                    "Действующий на основании приказа",
+                    authority,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
             authorities.append(f"({authority})")
     signature = (
         "____________________________/ "
@@ -579,6 +687,8 @@ class JustifiedParagraph(tk.Canvas):
             "foreground",
             PROTOCOL_PREVIEW_FOREGROUND,
         )
+        self.horizontal_padding = options.pop("horizontal_padding", 0)
+        self.vertical_padding = options.pop("vertical_padding", 0)
         super().__init__(
             parent,
             background=PROTOCOL_PREVIEW_BACKGROUND,
@@ -616,13 +726,14 @@ class JustifiedParagraph(tk.Canvas):
         if width <= 1:
             return
         self._last_width = width
+        text_width = max(1, width - 2 * self.horizontal_padding)
         self.delete("all")
         words = self._text.split()
         lines = []
         current_line = []
         for word in words:
             candidate = " ".join(current_line + [word])
-            if current_line and self._font.measure(candidate) > width:
+            if current_line and self._font.measure(candidate) > text_width:
                 lines.append(current_line)
                 current_line = [word]
             else:
@@ -631,14 +742,17 @@ class JustifiedParagraph(tk.Canvas):
             lines.append(current_line)
 
         line_height = self._font.metrics("linespace")
-        height = max(line_height, line_height * len(lines))
+        height = (
+            max(line_height, line_height * len(lines))
+            + 2 * self.vertical_padding
+        )
         if self.winfo_reqheight() != height:
             self.configure(height=height)
         for row, line in enumerate(lines):
-            y = row * line_height
+            y = self.vertical_padding + row * line_height
             if row == len(lines) - 1 or len(line) < 2:
                 self.create_text(
-                    0,
+                    self.horizontal_padding,
                     y,
                     text=" ".join(line),
                     anchor="nw",
@@ -647,8 +761,10 @@ class JustifiedParagraph(tk.Canvas):
                 )
                 continue
             word_widths = [self._font.measure(word) for word in line]
-            space_width = (width - sum(word_widths)) / (len(line) - 1)
-            x = 0
+            space_width = (
+                text_width - sum(word_widths)
+            ) / (len(line) - 1)
+            x = self.horizontal_padding
             for word, word_width in zip(line, word_widths):
                 self.create_text(
                     x,
@@ -829,6 +945,9 @@ class FieldNoteApp(tk.Tk):
         self._closing = False
         self._organization_lookup_in_progress = set()
         self._contractor_lookup_in_progress = set()
+        self._full_text_tooltip = None
+        self._full_text_tooltip_widget = None
+        self._full_text_tooltip_text = None
         self.protocol_current_snapshot = None
         self.protocol_current_id = None
         self.protocol_basis_id = None
@@ -836,6 +955,7 @@ class FieldNoteApp(tk.Tk):
         self.protocol_basis_number = ""
         self.protocol_basis_date = ""
         self.protocol_basis_task_manual_mode = False
+        self._protocol_basis_task_scroll_position = None
         self.protocol("WM_DELETE_WINDOW", self._close_application)
 
         try:
@@ -854,6 +974,21 @@ class FieldNoteApp(tk.Tk):
         self.bind_all("<Button-4>", self._on_mousewheel)
         self.bind_all("<Button-5>", self._on_mousewheel)
         self.bind_all(
+            "<Enter>",
+            self._show_clipped_text_tooltip,
+            add="+",
+        )
+        self.bind_all(
+            "<Leave>",
+            self._hide_clipped_text_tooltip,
+            add="+",
+        )
+        self.bind_all(
+            "<Motion>",
+            self._show_clipped_text_tooltip_for_dropdown_item,
+            add="+",
+        )
+        self.bind_all(
             "<Button-1>",
             self._close_date_picker_on_outside_click,
             add="+",
@@ -861,7 +996,9 @@ class FieldNoteApp(tk.Tk):
         self.after(100, self._darken_system_title_bar)
 
     def _paste_from_keyboard(self, event):
-        widget = self.focus_get()
+        widget = event.widget
+        if not getattr(widget, "_fieldnote_paste_callback", None):
+            widget = self.focus_get()
         if widget is None:
             return None
 
@@ -880,6 +1017,141 @@ class FieldNoteApp(tk.Tk):
             if self._copy_focused_text(widget):
                 return "break"
         return None
+
+    def _show_clipped_text_tooltip(self, event):
+        widget = event.widget
+        widget_path = str(widget)
+        if widget_path != self._full_text_tooltip_widget:
+            self._hide_clipped_text_tooltip()
+        if isinstance(widget, str):
+            try:
+                widget_class = self.tk.call("winfo", "class", widget)
+                if widget_class != "Listbox":
+                    return
+                text = self.tk.call(
+                    widget,
+                    "get",
+                    self.tk.call(widget, "nearest", event.y),
+                )
+                widget_font = self.tk.call(widget, "cget", "-font")
+                available_width = (
+                    int(self.tk.call("winfo", "width", widget)) - 12
+                )
+                widget_x = int(self.tk.call("winfo", "rootx", widget))
+                widget_y = int(self.tk.call("winfo", "rooty", widget))
+                widget_height = int(
+                    self.tk.call("winfo", "height", widget)
+                )
+                widget_path = widget
+            except tk.TclError:
+                return
+        elif isinstance(widget, ttk.Combobox):
+            text = widget.get()
+            widget_font = widget.cget("font")
+            available_width = widget.winfo_width() - 32
+            widget_x = widget.winfo_rootx()
+            widget_y = widget.winfo_rooty()
+            widget_height = widget.winfo_height()
+            widget_path = str(widget)
+        elif isinstance(widget, (ttk.Entry, tk.Entry)):
+            text = widget.get()
+            widget_font = widget.cget("font")
+            available_width = widget.winfo_width() - 16
+            widget_x = widget.winfo_rootx()
+            widget_y = widget.winfo_rooty()
+            widget_height = widget.winfo_height()
+            widget_path = str(widget)
+        elif isinstance(widget, tk.Listbox):
+            text = widget.get(widget.nearest(event.y))
+            widget_font = widget.cget("font")
+            available_width = widget.winfo_width() - 12
+            widget_x = widget.winfo_rootx()
+            widget_y = widget.winfo_rooty()
+            widget_height = widget.winfo_height()
+            widget_path = str(widget)
+        else:
+            return
+
+        if not text or not text.strip():
+            if widget_path == self._full_text_tooltip_widget:
+                self._hide_clipped_text_tooltip()
+            return
+
+        try:
+            measured_font = tkfont.Font(root=self, font=widget_font)
+            if (
+                available_width <= 0
+                or measured_font.measure(text) <= available_width
+            ):
+                if widget_path == self._full_text_tooltip_widget:
+                    self._hide_clipped_text_tooltip()
+                return
+        except tk.TclError:
+            return
+
+        if (
+            self._full_text_tooltip
+            and widget_path == self._full_text_tooltip_widget
+            and text == self._full_text_tooltip_text
+        ):
+            return
+        self._hide_clipped_text_tooltip()
+        tooltip = tk.Toplevel(self)
+        tooltip.wm_overrideredirect(True)
+        tooltip.configure(background=COLORS["border"])
+        tk.Label(
+            tooltip,
+            text=text,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 9),
+            padx=10,
+            pady=7,
+            justify="left",
+            anchor="w",
+            wraplength=480,
+        ).pack(padx=1, pady=1)
+        tooltip.update_idletasks()
+
+        x = widget_x + 12
+        y = widget_y + widget_height + 4
+        screen_width = self.winfo_screenwidth()
+        screen_height = self.winfo_screenheight()
+        tooltip_width = tooltip.winfo_reqwidth()
+        tooltip_height = tooltip.winfo_reqheight()
+        x = min(x, screen_width - tooltip_width - 8)
+        if y + tooltip_height > screen_height - 8:
+            y = widget_y - tooltip_height - 4
+        tooltip.geometry(f"+{max(4, x)}+{max(4, y)}")
+        self._full_text_tooltip = tooltip
+        self._full_text_tooltip_widget = widget_path
+        self._full_text_tooltip_text = text
+
+    def _show_clipped_text_tooltip_for_dropdown_item(self, event):
+        widget = event.widget
+        if isinstance(widget, tk.Listbox):
+            self._show_clipped_text_tooltip(event)
+            return
+        if not isinstance(widget, str):
+            return
+        try:
+            widget_class = self.tk.call("winfo", "class", widget)
+        except tk.TclError:
+            return
+        if widget_class == "Listbox":
+            self._show_clipped_text_tooltip(event)
+
+    def _hide_clipped_text_tooltip(self, event=None):
+        if (
+            event is not None
+            and str(event.widget) != self._full_text_tooltip_widget
+        ):
+            return
+        if self._full_text_tooltip:
+            self._full_text_tooltip.destroy()
+            self._full_text_tooltip = None
+            self._full_text_tooltip_widget = None
+            self._full_text_tooltip_text = None
 
     @staticmethod
     def _select_all_focused_text(widget):
@@ -1628,16 +1900,14 @@ class FieldNoteApp(tk.Tk):
         self._build_object_page()
         self._build_contractors_page()
         self._build_settings_page(main)
+        protocol_analytics_page = self._build_protocol_analytics_page(main)
         self.empty_pages = {
             "create_protocol": self._build_protocol_page(
                 main,
             ),
             "protocol_database": self._build_protocol_database_page(main),
-            "protocol_analytics": self._build_protocol_analytics_page(main),
-            "analytics": self._build_empty_page(
-                main,
-                "Аналитика",
-            ),
+            "protocol_analytics": protocol_analytics_page,
+            "analytics": protocol_analytics_page,
         }
 
         self.object_tab_label.bind("<Button-1>", lambda _event: self._show_tab("object"))
@@ -1947,7 +2217,7 @@ class FieldNoteApp(tk.Tk):
         )
         header_actions = ttk.Frame(header, style="App.TFrame")
         header_actions.grid(row=0, column=1, rowspan=2, sticky="e")
-        tk.Button(
+        self.protocol_analytics_export_button = tk.Button(
             header_actions,
             text="Экспорт",
             command=self._export_protocol_analytics_pdf,
@@ -1961,8 +2231,9 @@ class FieldNoteApp(tk.Tk):
             padx=14,
             pady=8,
             cursor="hand2",
-        ).pack(side="left", padx=(0, 8))
-        tk.Button(
+        )
+        self.protocol_analytics_export_button.pack(side="left", padx=(0, 8))
+        self.protocol_analytics_return_button = tk.Button(
             header_actions,
             text="Вернуться к протоколу",
             command=lambda: self._show_page("saved_protocol"),
@@ -1976,7 +2247,93 @@ class FieldNoteApp(tk.Tk):
             padx=14,
             pady=8,
             cursor="hand2",
-        ).pack(side="left")
+        )
+        self.protocol_analytics_return_button.pack(side="left")
+
+        self.analytics_period_var = tk.StringVar(value="За все время")
+        self.analytics_period_filter = ttk.Frame(header, style="App.TFrame")
+        self.analytics_period_filter.grid(
+            row=2,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(12, 0),
+        )
+        ttk.Label(
+            self.analytics_period_filter,
+            text="Период:",
+            style="PageSubtitle.TLabel",
+        ).pack(side="left", padx=(0, 8))
+        self.analytics_period_combo = ttk.Combobox(
+            self.analytics_period_filter,
+            textvariable=self.analytics_period_var,
+            values=(
+                "По последнему протоколу",
+                "За последний год",
+                "С начала года",
+                "За все время",
+                "За выбранный период",
+            ),
+            state="readonly",
+            width=24,
+            style="Dark.TCombobox",
+        )
+        self.analytics_period_combo.pack(side="left")
+        self.analytics_period_combo.bind(
+            "<<ComboboxSelected>>",
+            self._on_analytics_period_change,
+        )
+        self.analytics_custom_period = ttk.Frame(
+            self.analytics_period_filter,
+            style="App.TFrame",
+        )
+        ttk.Label(
+            self.analytics_custom_period,
+            text="с",
+            style="PageSubtitle.TLabel",
+        ).pack(side="left", padx=(12, 5))
+        self.analytics_period_start_entry = ttk.Entry(
+            self.analytics_custom_period,
+            width=12,
+            style="Dark.TEntry",
+        )
+        self.analytics_period_start_entry.pack(side="left")
+        self._set_protocol_date_placeholder(
+            self.analytics_period_start_entry,
+            "ДД.ММ.ГГГГ",
+        )
+        ttk.Label(
+            self.analytics_custom_period,
+            text="по",
+            style="PageSubtitle.TLabel",
+        ).pack(side="left", padx=5)
+        self.analytics_period_end_entry = ttk.Entry(
+            self.analytics_custom_period,
+            width=12,
+            style="Dark.TEntry",
+        )
+        self.analytics_period_end_entry.pack(side="left")
+        self._set_protocol_date_placeholder(
+            self.analytics_period_end_entry,
+            "ДД.ММ.ГГГГ",
+        )
+        self.analytics_period_apply_button = tk.Button(
+            self.analytics_period_filter,
+            text="Показать",
+            command=self._refresh_general_analytics,
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        )
+        self.analytics_period_apply_button.pack(side="left", padx=(10, 0))
+        self.analytics_period_filter.grid_remove()
 
         content = tk.Frame(
             page,
@@ -3526,7 +3883,12 @@ class FieldNoteApp(tk.Tk):
             sticky="ew",
             pady=(0, 8),
         )
-        for column, weight in enumerate((7, 36, 40, 17)):
+        self.protocol_preview_appendix_column_weights = (
+            PROTOCOL_TASK_TABLE_WIDTHS
+        )
+        for column, weight in enumerate(
+            self.protocol_preview_appendix_column_weights
+        ):
             self.protocol_preview_appendix_table.columnconfigure(
                 column,
                 weight=weight,
@@ -3925,6 +4287,7 @@ class FieldNoteApp(tk.Tk):
         responsible_combo.pack(fill="x", padx=4, pady=4)
         row_data["responsible_combo"] = responsible_combo
         self._bind_protocol_combobox_popup(responsible_combo)
+        self._bind_paste(responsible_combo, lambda _widget: None)
 
         due_date_field = ttk.Frame(cells[4], style="Surface.TFrame")
         due_date_field.pack(fill="x", padx=4, pady=(4, 0))
@@ -3976,6 +4339,13 @@ class FieldNoteApp(tk.Tk):
         contract_combo.pack(fill="x", padx=4, pady=4)
         row_data["contract_combo"] = contract_combo
         self._bind_protocol_combobox_popup(contract_combo)
+        self._bind_paste(contract_combo, lambda _widget: None)
+
+        self._bind_paste(
+            organization_combo,
+            lambda _widget, current=row_data:
+            self._on_protocol_organization_typed(current),
+        )
 
         self.protocol_rows.append(row_data)
         self._update_protocol_table_scrollregion()
@@ -4904,6 +5274,8 @@ class FieldNoteApp(tk.Tk):
                 ),
                 add="+",
             )
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            combobox.bind(sequence, self._on_mousewheel, add="+")
 
     def _get_monitor_work_area(self, widget):
         from ctypes import wintypes
@@ -5106,14 +5478,51 @@ class FieldNoteApp(tk.Tk):
         row_data["organization_combo"].configure(values=matches)
         self._protocol_organization_changed(row_data)
 
+    def _filter_protocol_combobox_options(self, combobox, options):
+        query = combobox.get().strip().casefold()
+        options = tuple(options)
+        matches = (
+            tuple(
+                option
+                for option in options
+                if query in str(option).casefold()
+            )
+            if query
+            else options
+        )
+        combobox.configure(values=matches)
+
+    def _bind_protocol_combobox_search(self, combobox, get_options):
+        combobox.bind(
+            "<KeyRelease>",
+            lambda _event:
+            self._filter_protocol_combobox_options(
+                combobox,
+                get_options(),
+            ),
+            add="+",
+        )
+        combobox.bind(
+            "<<ComboboxSelected>>",
+            lambda _event:
+            combobox.configure(values=tuple(get_options())),
+            add="+",
+        )
+
     def _protocol_organization_changed(self, row_data, preserve_selection=False):
         organization_name = row_data["organization_var"].get()
         organization = self.protocol_organizations.get(organization_name)
+        is_manual_basis_task = (
+            row_data.get("manual_organization_combo") is not None
+        )
         previous_person = row_data["responsible_var"].get()
         previous_contract = row_data["contract_var"].get()
         if not organization:
             row_data["responsible_var"].set("")
-            row_data["responsible_combo"].configure(values=())
+            row_data["responsible_combo"].configure(
+                values=(),
+                state="readonly",
+            )
             row_data["contract_var"].set("")
             row_data["contract_combo"].configure(
                 values=(),
@@ -5128,7 +5537,10 @@ class FieldNoteApp(tk.Tk):
             return
 
         people = organization["people"]
-        row_data["responsible_combo"].configure(values=people)
+        row_data["responsible_combo"].configure(
+            values=people,
+            state="normal" if is_manual_basis_task else "readonly",
+        )
         responsible_person = (
             previous_person
             if preserve_selection and previous_person in people
@@ -5140,7 +5552,11 @@ class FieldNoteApp(tk.Tk):
 
         contracts = organization["contracts"]
         row_data["contract_combo"].configure(
-            state="disabled" if organization["is_our_organization"] else "readonly",
+            state=(
+                "disabled"
+                if organization["is_our_organization"]
+                else "normal" if is_manual_basis_task else "readonly"
+            ),
         )
         row_data["contract_combo"].configure(values=contracts)
         if organization["is_our_organization"]:
@@ -5738,6 +6154,10 @@ class FieldNoteApp(tk.Tk):
         }
 
     def _add_protocol_manual_basis_task(self):
+        scroll_position = self.protocol_basis_task_canvas.canvasy(0)
+        self._protocol_basis_task_scroll_position = (
+            scroll_position if scroll_position > 0 else None
+        )
         tasks = [
             self._serialize_protocol_manual_basis_task(row_data)
             for row_data in self.protocol_basis_task_row_data
@@ -5885,6 +6305,23 @@ class FieldNoteApp(tk.Tk):
                     if value:
                         text_widget.insert("1.0", value)
                     manual_content_text = text_widget
+                    self._bind_paste(
+                        text_widget,
+                        lambda widget:
+                        self._schedule_text_resize(widget),
+                    )
+                    text_widget.bind(
+                        "<KeyRelease>",
+                        lambda _event, widget=text_widget:
+                        self._schedule_text_resize(widget),
+                        add="+",
+                    )
+                    text_widget.bind(
+                        "<Configure>",
+                        lambda _event, widget=text_widget:
+                        self._schedule_text_resize(widget),
+                        add="+",
+                    )
                     label = None
                 elif manual_mode and column == 2:
                     organization_name = str(
@@ -5904,7 +6341,7 @@ class FieldNoteApp(tk.Tk):
                         cell,
                         textvariable=manual_organization_var,
                         values=tuple(self.protocol_organizations),
-                        state="readonly",
+                        state="normal",
                         style="Dark.TCombobox",
                         width=18,
                     )
@@ -5919,7 +6356,7 @@ class FieldNoteApp(tk.Tk):
                     manual_responsible_combo = ttk.Combobox(
                         cell,
                         textvariable=manual_responsible_var,
-                        state="readonly",
+                        state="normal",
                         style="Dark.TCombobox",
                         width=18,
                     )
@@ -5931,13 +6368,17 @@ class FieldNoteApp(tk.Tk):
                     self._bind_protocol_combobox_popup(
                         manual_responsible_combo
                     )
+                    self._bind_paste(
+                        manual_responsible_combo,
+                        lambda _widget: None,
+                    )
                     manual_contract_var = tk.StringVar(
                         value=str(task.get("contract") or "")
                     )
                     manual_contract_combo = ttk.Combobox(
                         cell,
                         textvariable=manual_contract_var,
-                        state="readonly",
+                        state="normal",
                         style="Dark.TCombobox",
                         width=18,
                     )
@@ -5951,6 +6392,14 @@ class FieldNoteApp(tk.Tk):
                     )
                     self._bind_protocol_combobox_popup(
                         manual_contract_combo
+                    )
+                    self._bind_paste(
+                        manual_organization_combo,
+                        lambda _widget: None,
+                    )
+                    self._bind_paste(
+                        manual_contract_combo,
+                        lambda _widget: None,
                     )
                     label = None
                 elif manual_mode and column == 3:
@@ -6000,6 +6449,12 @@ class FieldNoteApp(tk.Tk):
                 cell_labels.append(label)
 
             status_var = tk.StringVar(value=initial_status)
+            status_options = (
+                "Выполнено",
+                "Не выполнено",
+                "В работе",
+                "На проверке",
+            )
             status_cell = tk.Frame(
                 row_frame,
                 background=COLORS["surface"],
@@ -6011,13 +6466,8 @@ class FieldNoteApp(tk.Tk):
             status_combo = ttk.Combobox(
                 status_cell,
                 textvariable=status_var,
-                values=(
-                    "Выполнено",
-                    "Не выполнено",
-                    "В работе",
-                    "На проверке",
-                ),
-                state="readonly",
+                values=status_options,
+                state="normal",
                 style="Dark.TCombobox",
                 width=8,
             )
@@ -6098,6 +6548,28 @@ class FieldNoteApp(tk.Tk):
                     row_data,
                     preserve_selection=True,
                 )
+                self._bind_protocol_combobox_search(
+                    manual_responsible_combo,
+                    lambda current=row_data:
+                    self.protocol_organizations.get(
+                        current["organization_var"].get(),
+                        {},
+                    ).get("people", ()),
+                )
+                self._bind_protocol_combobox_search(
+                    manual_contract_combo,
+                    lambda current=row_data:
+                    self.protocol_organizations.get(
+                        current["organization_var"].get(),
+                        {},
+                    ).get("contracts", ()),
+                )
+                manual_organization_combo.bind(
+                    "<KeyRelease>",
+                    lambda _event, current=row_data:
+                    self._on_protocol_organization_typed(current),
+                    add="+",
+                )
                 delete_button = tk.Button(
                     cells[1],
                     text="×",
@@ -6118,7 +6590,7 @@ class FieldNoteApp(tk.Tk):
                 manual_organization_combo.bind(
                     "<<ComboboxSelected>>",
                     lambda _event, current=row_data:
-                    self._protocol_organization_changed(current),
+                    self._on_protocol_organization_selected(current),
                 )
             next_meeting_checkbox = tk.Checkbutton(
                 new_due_date_cell,
@@ -6149,10 +6621,23 @@ class FieldNoteApp(tk.Tk):
                 self._set_protocol_basis_task_date_state(row_data)
             self.protocol_basis_task_row_data.append(row_data)
             status_combo.bind(
-                "<<ComboboxSelected>>",
-                lambda _event, current=row_data:
-                self._set_protocol_basis_task_status(current),
+                "<KeyRelease>",
+                lambda _event, current=row_data, options=status_options:
+                self._on_protocol_basis_task_status_typed(
+                    current,
+                    options,
+                ),
+                add="+",
             )
+            status_combo.bind(
+                "<<ComboboxSelected>>",
+                lambda _event, current=row_data, options=status_options:
+                self._on_protocol_basis_task_status_selected(
+                    current,
+                    options,
+                ),
+            )
+            self._bind_paste(status_combo, lambda _widget: None)
             new_due_date_entry.bind(
                 "<KeyRelease>",
                 lambda _event, current=row_data:
@@ -6172,6 +6657,19 @@ class FieldNoteApp(tk.Tk):
     def _set_protocol_basis_task_status(self, row_data):
         self._set_protocol_basis_task_date_state(row_data)
         self._move_protocol_basis_task_to_end_if_complete(row_data)
+
+    def _on_protocol_basis_task_status_typed(self, row_data, options):
+        self._filter_protocol_combobox_options(
+            row_data["status_combo"],
+            options,
+        )
+        self._set_protocol_basis_task_date_state(row_data)
+        if row_data["status_var"].get() in options:
+            self._move_protocol_basis_task_to_end_if_complete(row_data)
+
+    def _on_protocol_basis_task_status_selected(self, row_data, options):
+        self._set_protocol_basis_task_status(row_data)
+        row_data["status_combo"].configure(values=options)
 
     def _move_protocol_basis_task_to_end_if_complete(self, row_data):
         status = row_data["status_var"].get()
@@ -6211,130 +6709,6 @@ class FieldNoteApp(tk.Tk):
         checkbox.pack(anchor="w", padx=5, pady=(0, 4))
 
     def _validate_protocol_basis_tasks_step(self):
-        incomplete_rows = []
-        first_invalid_widget = None
-        allowed_statuses = (
-            "Выполнено",
-            "Не выполнено",
-            "В работе",
-            "На проверке",
-        )
-        no_deadline_statuses = ("Выполнено", "На проверке")
-
-        for row_number, row_data in enumerate(
-            self.protocol_basis_task_row_data,
-            start=1,
-        ):
-            status = row_data["status_var"].get()
-            if self.protocol_basis_task_manual_mode:
-                manual_task = self._serialize_protocol_manual_basis_task(
-                    row_data
-                )
-                missing_fields = []
-                invalid_widget = None
-                if not manual_task["content"]:
-                    missing_fields.append("содержание поручения")
-                    invalid_widget = row_data["manual_content_text"]
-                if not (
-                    manual_task["organization"]
-                    and manual_task["responsible_person"]
-                ):
-                    missing_fields.append(
-                        "подрядчика и ответственного из справочника"
-                    )
-                    if invalid_widget is None:
-                        invalid_widget = row_data[
-                            "manual_responsible_combo"
-                        ]
-                organization_data = self.protocol_organizations.get(
-                    manual_task["organization"]
-                )
-                if (
-                    organization_data
-                    and not organization_data["is_our_organization"]
-                    and not manual_task["contract"]
-                ):
-                    missing_fields.append("договор")
-                    if invalid_widget is None:
-                        invalid_widget = row_data["contract_combo"]
-                if not manual_task["due_date"]:
-                    missing_fields.append(
-                        "срок выполнения в формате ДД/ММ/ГГГГ "
-                        "или ДД.ММ.ГГГГ"
-                    )
-                    if invalid_widget is None:
-                        invalid_widget = row_data[
-                            "original_due_date_entry"
-                        ]
-                if status not in allowed_statuses:
-                    missing_fields.append("статус")
-                    if invalid_widget is None:
-                        invalid_widget = row_data["status_combo"]
-                elif (
-                    status not in no_deadline_statuses
-                    and not manual_task["_entry_new_due_date"]
-                ):
-                    missing_fields.append(
-                        "новый срок в формате ДД/ММ/ГГГГ или ДД.ММ.ГГГГ"
-                    )
-                    if invalid_widget is None:
-                        invalid_widget = row_data["new_due_date_entry"]
-
-                if missing_fields:
-                    incomplete_rows.append(
-                        f"Строка {row_number}: {', '.join(missing_fields)}."
-                    )
-                    if first_invalid_widget is None:
-                        first_invalid_widget = invalid_widget
-                continue
-
-            missing_fields = []
-            invalid_widget = None
-            if status not in allowed_statuses:
-                missing_fields.append("статус")
-                invalid_widget = row_data["status_combo"]
-            elif status not in no_deadline_statuses and not (
-                self._get_protocol_date_value(
-                    row_data["new_due_date_entry"]
-                )
-            ):
-                missing_fields.append(
-                    "новый срок в формате ДД/ММ/ГГГГ или ДД.ММ.ГГГГ"
-                )
-                invalid_widget = row_data["new_due_date_entry"]
-
-            if missing_fields:
-                incomplete_rows.append(
-                    f"Строка {row_number}: {', '.join(missing_fields)}."
-                )
-                if first_invalid_widget is None:
-                    first_invalid_widget = invalid_widget
-
-        if (
-            self.protocol_basis_task_manual_mode
-            and not self.protocol_basis_task_row_data
-        ):
-            messagebox.showwarning(
-                "Нет задач прошлого протокола",
-                "Добавьте хотя бы одну задачу или вернитесь к предыдущему "
-                "шагу.",
-                parent=self,
-            )
-            self.protocol_manual_basis_add_button.focus_set()
-            return
-
-        if incomplete_rows:
-            messagebox.showwarning(
-                "Заполните задачи прошлого протокола",
-                "Перед переходом заполните все поля в задачах прошлого "
-                "протокола:\n"
-                + "\n".join(incomplete_rows),
-                parent=self,
-            )
-            if first_invalid_widget is not None:
-                first_invalid_widget.focus_set()
-            return
-
         self._show_protocol_step("current_tasks")
 
     def _set_protocol_basis_task_due_date_to_next_meeting(self, row_data):
@@ -6398,12 +6772,38 @@ class FieldNoteApp(tk.Tk):
             else:
                 self.protocol_basis_task_scrollbar.grid_remove()
                 self.protocol_basis_task_header.grid_configure(padx=0)
-                self.protocol_basis_task_canvas.yview_moveto(0)
+                if self._protocol_basis_task_scroll_position is None:
+                    self.protocol_basis_task_canvas.yview_moveto(0)
             self.after_idle(self._align_protocol_basis_task_columns)
         else:
-            if not needs_scrollbar:
+            if (
+                not needs_scrollbar
+                and self._protocol_basis_task_scroll_position is None
+            ):
                 self.protocol_basis_task_canvas.yview_moveto(0)
             self._align_protocol_basis_task_columns()
+
+        if (
+            needs_scrollbar
+            and self._protocol_basis_task_scroll_position is not None
+        ):
+            self.after_idle(self._restore_protocol_basis_task_scroll_position)
+
+    def _restore_protocol_basis_task_scroll_position(self):
+        scroll_position = self._protocol_basis_task_scroll_position
+        bounds = self.protocol_basis_task_canvas.bbox("all")
+        if scroll_position is None or bounds is None:
+            return
+
+        content_height = bounds[3] - bounds[1]
+        canvas_height = self.protocol_basis_task_canvas.winfo_height()
+        max_scroll_position = max(0, content_height - canvas_height)
+        scroll_position = min(scroll_position, max_scroll_position)
+        if content_height > 0:
+            self.protocol_basis_task_canvas.yview_moveto(
+                scroll_position / content_height
+            )
+        self._protocol_basis_task_scroll_position = None
 
     def _align_protocol_basis_task_columns(self):
         canvas_width = self.protocol_basis_task_canvas.winfo_width()
@@ -6792,7 +7192,7 @@ class FieldNoteApp(tk.Tk):
                     index,
                     column,
                     value,
-                    justify="left" if column == 1 else "center",
+                    justify="fill" if column == 1 else "center",
                     anchor="w" if column == 1 else "center",
                     table=self.protocol_preview_basis_table,
                     label_collection=self.protocol_preview_basis_table_labels,
@@ -7029,6 +7429,20 @@ class FieldNoteApp(tk.Tk):
                 parent=self,
             )
             return
+        incomplete_rows, first_invalid_widget = (
+            self._get_incomplete_protocol_basis_task_rows()
+        )
+        if incomplete_rows:
+            messagebox.showwarning(
+                "Нельзя опубликовать протокол",
+                "Заполните поля в задачах прошлого протокола:\n"
+                + "\n".join(incomplete_rows),
+                parent=self,
+            )
+            self._show_protocol_step("basis_tasks")
+            if first_invalid_widget is not None:
+                first_invalid_widget.focus_set()
+            return
         try:
             self._store_protocol_snapshot(snapshot)
         except (sqlite3.Error, TypeError, ValueError) as error:
@@ -7043,6 +7457,98 @@ class FieldNoteApp(tk.Tk):
         self.protocol_current_snapshot = None
         self.protocol_current_id = None
         self._show_page("protocol_database")
+
+    def _get_incomplete_protocol_basis_task_rows(self):
+        incomplete_rows = []
+        first_invalid_widget = None
+        allowed_statuses = (
+            "Выполнено",
+            "Не выполнено",
+            "В работе",
+            "На проверке",
+        )
+        no_deadline_statuses = ("Выполнено", "На проверке")
+
+        for row_number, row_data in enumerate(
+            self.protocol_basis_task_row_data,
+            start=1,
+        ):
+            status = row_data["status_var"].get()
+            missing_fields = []
+            invalid_widget = None
+
+            if self.protocol_basis_task_manual_mode:
+                manual_task = self._serialize_protocol_manual_basis_task(
+                    row_data
+                )
+                if not manual_task["content"]:
+                    missing_fields.append("содержание поручения")
+                    invalid_widget = row_data["manual_content_text"]
+                if not (
+                    manual_task["organization"]
+                    and manual_task["responsible_person"]
+                ):
+                    missing_fields.append(
+                        "подрядчика и ответственного из справочника"
+                    )
+                    if invalid_widget is None:
+                        invalid_widget = row_data[
+                            "manual_responsible_combo"
+                        ]
+                organization_data = self.protocol_organizations.get(
+                    manual_task["organization"]
+                )
+                if (
+                    organization_data
+                    and not organization_data["is_our_organization"]
+                    and not manual_task["contract"]
+                ):
+                    missing_fields.append("договор")
+                    if invalid_widget is None:
+                        invalid_widget = row_data["contract_combo"]
+                if not manual_task["due_date"]:
+                    missing_fields.append(
+                        "срок выполнения в формате ДД/ММ/ГГГГ "
+                        "или ДД.ММ.ГГГГ"
+                    )
+                    if invalid_widget is None:
+                        invalid_widget = row_data[
+                            "original_due_date_entry"
+                        ]
+                new_due_date = manual_task["_entry_new_due_date"]
+            else:
+                new_due_date = self._get_protocol_date_value(
+                    row_data["new_due_date_entry"]
+                )
+
+            if status not in allowed_statuses:
+                missing_fields.append("статус")
+                if invalid_widget is None:
+                    invalid_widget = row_data["status_combo"]
+            elif status not in no_deadline_statuses and not new_due_date:
+                missing_fields.append(
+                    "новый срок в формате ДД/ММ/ГГГГ или ДД.ММ.ГГГГ"
+                )
+                if invalid_widget is None:
+                    invalid_widget = row_data["new_due_date_entry"]
+
+            if missing_fields:
+                incomplete_rows.append(
+                    f"Строка {row_number}: {', '.join(missing_fields)}."
+                )
+                if first_invalid_widget is None:
+                    first_invalid_widget = invalid_widget
+
+        if (
+            self.protocol_basis_task_manual_mode
+            and not self.protocol_basis_task_row_data
+        ):
+            incomplete_rows.append(
+                "Добавьте хотя бы одну задачу прошлого протокола."
+            )
+            first_invalid_widget = self.protocol_manual_basis_add_button
+
+        return incomplete_rows, first_invalid_widget
 
     @staticmethod
     def _store_protocol_snapshot(snapshot):
@@ -7164,6 +7670,18 @@ class FieldNoteApp(tk.Tk):
             return ""
         if authority.casefold() == "устав":
             authority = "Устава"
+        elif re.match(
+            r"^приказ(?:а)?(?=\s|№|$)",
+            authority,
+            flags=re.IGNORECASE,
+        ):
+            authority = re.sub(
+                r"^приказ(?:а)?(?=\s|№|$)",
+                "приказа",
+                authority,
+                count=1,
+                flags=re.IGNORECASE,
+            )
         else:
             authority = re.sub(
                 r"^Доверенность(?=\s|№|$)",
@@ -7527,7 +8045,7 @@ class FieldNoteApp(tk.Tk):
                 index,
                 1,
                 task["content"],
-                justify="left",
+                justify="fill",
                 anchor="w",
             )
             self._add_protocol_preview_table_cell(
@@ -7549,6 +8067,27 @@ class FieldNoteApp(tk.Tk):
         for widget in self.protocol_preview_appendix_table.winfo_children():
             widget.destroy()
         self.protocol_preview_appendix_table_labels.clear()
+        appendix_organizations = [
+            _format_protocol_appendix_organizations(task)
+            for task in tasks
+        ]
+        self.protocol_preview_appendix_column_weights = (
+            PROTOCOL_APPENDIX_ALL_CONTRACTORS_WIDTHS
+            if tasks
+            and all(
+                organization == "Подрядчикам"
+                for organization in appendix_organizations
+            )
+            else PROTOCOL_TASK_TABLE_WIDTHS
+        )
+        for column, weight in enumerate(
+            self.protocol_preview_appendix_column_weights
+        ):
+            self.protocol_preview_appendix_table.columnconfigure(
+                column,
+                weight=weight,
+                uniform="protocol_preview_appendix_columns",
+            )
         if not tasks:
             self.protocol_preview_appendix_title.grid_remove()
             self.protocol_preview_appendix_table.grid_remove()
@@ -7583,7 +8122,10 @@ class FieldNoteApp(tk.Tk):
                 label_collection=self.protocol_preview_appendix_table_labels,
             )
 
-        for index, task in enumerate(tasks, start=1):
+        for index, (task, organizations) in enumerate(
+            zip(tasks, appendix_organizations),
+            start=1,
+        ):
             self._add_protocol_preview_table_cell(
                 index,
                 0,
@@ -7595,7 +8137,7 @@ class FieldNoteApp(tk.Tk):
                 index,
                 1,
                 task.get("content", ""),
-                justify="left",
+                justify="fill",
                 anchor="w",
                 table=self.protocol_preview_appendix_table,
                 label_collection=self.protocol_preview_appendix_table_labels,
@@ -7603,7 +8145,7 @@ class FieldNoteApp(tk.Tk):
             self._add_protocol_preview_table_cell(
                 index,
                 2,
-                _format_protocol_appendix_organizations(task),
+                organizations,
                 table=self.protocol_preview_appendix_table,
                 label_collection=self.protocol_preview_appendix_table_labels,
             )
@@ -7641,7 +8183,11 @@ class FieldNoteApp(tk.Tk):
             highlightbackground=PROTOCOL_PREVIEW_FOREGROUND,
             highlightthickness=1,
         )
-        cell.grid(row=row, column=column, sticky="nsew")
+        cell.grid(
+            row=row,
+            column=column,
+            sticky="nsew",
+        )
         font = (
             ("Times New Roman", 9, "bold")
             if is_header
@@ -7650,19 +8196,30 @@ class FieldNoteApp(tk.Tk):
                 9 if column == 2 else 10,
             )
         )
-        label = tk.Label(
-            cell,
-            text=text,
-            background=PROTOCOL_PREVIEW_BACKGROUND,
-            foreground=PROTOCOL_PREVIEW_FOREGROUND,
-            font=font,
-            justify=justify,
-            anchor=anchor,
-            wraplength=250,
-            padx=3,
-            pady=2 if column == 2 else 4,
-        )
-        label._protocol_preview_base_font = font
+        if justify == "fill":
+            label = JustifiedParagraph(
+                cell,
+                font,
+                foreground=PROTOCOL_PREVIEW_FOREGROUND,
+                horizontal_padding=4,
+                vertical_padding=2,
+            )
+            label.set_text(text)
+        else:
+            label = tk.Label(
+                cell,
+                text=text,
+                background=PROTOCOL_PREVIEW_BACKGROUND,
+                foreground=PROTOCOL_PREVIEW_FOREGROUND,
+                font=font,
+                justify=justify,
+                anchor=anchor,
+                wraplength=250,
+                padx=3,
+                pady=2 if column == 2 else 4,
+            )
+        if not isinstance(label, JustifiedParagraph):
+            label._protocol_preview_base_font = font
         label.pack(fill="both", expand=True)
         labels.append((label, column))
 
@@ -7675,7 +8232,10 @@ class FieldNoteApp(tk.Tk):
             label.configure(wraplength=max(80, content_width - 24))
         for labels, column_weights in (
             (self.protocol_preview_table_labels, (7, 36, 40, 17)),
-            (self.protocol_preview_appendix_table_labels, (7, 36, 40, 17)),
+            (
+                self.protocol_preview_appendix_table_labels,
+                self.protocol_preview_appendix_column_weights,
+            ),
             (
                 self.protocol_preview_basis_table_labels,
                 (6, 30, 35, 13, 16),
@@ -7683,6 +8243,8 @@ class FieldNoteApp(tk.Tk):
         ):
             total_weight = sum(column_weights)
             for label, column in labels:
+                if isinstance(label, JustifiedParagraph):
+                    continue
                 column_width = (
                     content_width * column_weights[column] // total_weight
                 )
@@ -8148,9 +8710,176 @@ class FieldNoteApp(tk.Tk):
             )
         self.protocol_database_rows.columnconfigure(0, weight=1)
 
-    def _refresh_protocol_analytics(self):
-        snapshot = self.protocol_current_snapshot
-        if snapshot is None or self.protocol_current_id is None:
+    def _on_analytics_period_change(self, _event=None):
+        if self.analytics_period_var.get() == "За выбранный период":
+            self.analytics_custom_period.pack(
+                side="left",
+                before=self.analytics_period_apply_button,
+            )
+            return
+        self.analytics_custom_period.pack_forget()
+        self._refresh_general_analytics()
+
+    def _refresh_general_analytics(self):
+        self.analytics_period_filter.grid()
+        self.protocol_analytics_export_button.configure(state="disabled")
+        self.protocol_analytics_export_button.pack(
+            side="left",
+            padx=(0, 8),
+        )
+        self.protocol_analytics_return_button.pack_forget()
+
+        period = self.analytics_period_var.get()
+        try:
+            with sqlite3.connect(DB_PATH) as connection:
+                protocol_rows = connection.execute(
+                    """
+                    SELECT id, protocol_number, protocol_date, snapshot_json
+                    FROM protocols
+                    ORDER BY id DESC
+                    """
+                ).fetchall()
+            protocols = []
+            for protocol_id, number, protocol_date, snapshot_json in protocol_rows:
+                snapshot = json.loads(snapshot_json)
+                if not isinstance(snapshot, dict):
+                    raise ValueError(
+                        f"Данные протокола №{number} имеют неверный формат."
+                    )
+                protocols.append(
+                    {
+                        "id": protocol_id,
+                        "number": number,
+                        "date": protocol_date,
+                        "snapshot": snapshot,
+                        "parsed_date": _parse_analytics_date(protocol_date),
+                    }
+                )
+        except sqlite3.Error as error:
+            messagebox.showerror(
+                "Не удалось загрузить аналитику",
+                str(error),
+                parent=self,
+            )
+            return False
+        except (TypeError, ValueError) as error:
+            messagebox.showerror(
+                "Не удалось загрузить аналитику",
+                str(error),
+                parent=self,
+            )
+            return False
+
+        start_date = None
+        end_date = None
+        if period == "За выбранный период":
+            start_date = _parse_analytics_date(
+                self.analytics_period_start_entry.get()
+            )
+            end_date = _parse_analytics_date(
+                self.analytics_period_end_entry.get()
+            )
+        try:
+            selected_protocols, period_description = (
+                _analytics_protocols_for_period(
+                    protocols,
+                    period,
+                    datetime.now().date(),
+                    start_date,
+                    end_date,
+                )
+            )
+        except ValueError as error:
+            messagebox.showerror(
+                "Некорректный период",
+                str(error),
+                parent=self,
+            )
+            return False
+
+        combined_snapshot = {
+            "basis_tasks": [],
+            "absent_organizations": [],
+        }
+        for protocol in selected_protocols:
+            snapshot = protocol["snapshot"]
+            basis_tasks = snapshot.get("basis_tasks", [])
+            absent_organizations = snapshot.get("absent_organizations", [])
+            if not isinstance(basis_tasks, list) or any(
+                not isinstance(task, dict) for task in basis_tasks
+            ):
+                messagebox.showerror(
+                    "Не удалось построить аналитику",
+                    "Таблица задач одного из протоколов имеет неверный формат.",
+                    parent=self,
+                )
+                return False
+            if not isinstance(absent_organizations, list) or any(
+                not isinstance(name, str) for name in absent_organizations
+            ):
+                messagebox.showerror(
+                    "Не удалось построить аналитику",
+                    "Список отсутствовавших организаций одного из "
+                    "протоколов имеет неверный формат.",
+                    parent=self,
+                )
+                return False
+            combined_snapshot["basis_tasks"].extend(basis_tasks)
+            combined_snapshot["absent_organizations"].extend(
+                absent_organizations
+            )
+
+        subtitle = period_description
+        if not selected_protocols:
+            subtitle += " · протоколов не найдено"
+        refreshed = self._refresh_protocol_analytics(
+            snapshot_override=combined_snapshot,
+            title_override="Аналитика",
+            subtitle_override=subtitle,
+        )
+        if refreshed and period == "За все время":
+            first_protocol_date = min(
+                (
+                    protocol["parsed_date"]
+                    for protocol in selected_protocols
+                    if protocol["parsed_date"] is not None
+                ),
+                default=None,
+            )
+            if first_protocol_date is not None:
+                self.protocol_analytics_pdf_subtitle = (
+                    f"За все время (с {first_protocol_date:%d.%m.%Y})"
+                )
+        return refreshed
+
+    def _refresh_protocol_analytics(
+        self,
+        snapshot_override=None,
+        title_override=None,
+        subtitle_override=None,
+    ):
+        is_general_analytics = snapshot_override is not None
+        if is_general_analytics:
+            self.analytics_period_filter.grid()
+            self.protocol_analytics_export_button.configure(state="disabled")
+            self.protocol_analytics_export_button.pack(
+                side="left",
+                padx=(0, 8),
+            )
+            self.protocol_analytics_return_button.pack_forget()
+            snapshot = snapshot_override
+        else:
+            self.analytics_period_filter.grid_remove()
+            self.protocol_analytics_export_button.configure(state="normal")
+            self.protocol_analytics_export_button.pack(
+                side="left",
+                padx=(0, 8),
+            )
+            self.protocol_analytics_return_button.pack(side="left")
+            snapshot = self.protocol_current_snapshot
+        if snapshot is None or (
+            not is_general_analytics and self.protocol_current_id is None
+        ):
             messagebox.showerror(
                 "Не удалось открыть аналитику",
                 "Сначала откройте сохранённый протокол из базы.",
@@ -8220,7 +8949,8 @@ class FieldNoteApp(tk.Tk):
                 str(error),
                 parent=self,
             )
-            self._show_page("saved_protocol")
+            if not is_general_analytics:
+                self._show_page("saved_protocol")
             return False
         except (TypeError, ValueError) as error:
             messagebox.showerror(
@@ -8228,19 +8958,35 @@ class FieldNoteApp(tk.Tk):
                 str(error),
                 parent=self,
             )
-            self._show_page("saved_protocol")
+            if not is_general_analytics:
+                self._show_page("saved_protocol")
             return False
 
         self.protocol_analytics_snapshot = snapshot
         self.protocol_analytics_data = analytics
-        number = str(snapshot.get("protocol_number") or "").strip() or "—"
-        date = str(snapshot.get("protocol_date") or "").strip() or "—"
+        self.protocol_analytics_is_general = is_general_analytics
+        self.protocol_analytics_pdf_title = (
+            title_override
+            if title_override is not None
+            else (
+                "Аналитика по протоколу №"
+                f'{str(snapshot.get("protocol_number") or "").strip() or "—"} '
+                f'от {str(snapshot.get("protocol_date") or "").strip() or "—"}г.'
+            )
+        )
+        self.protocol_analytics_pdf_subtitle = (
+            subtitle_override if is_general_analytics else ""
+        )
         self.protocol_analytics_title.configure(
-            text=f"Аналитика по протоколу №{number} от {date}г."
+            text=self.protocol_analytics_pdf_title
         )
         self.protocol_analytics_subtitle.configure(
             text=(
-                "Статусы, сроки, нагрузка подрядчиков и возможные штрафы"
+                subtitle_override
+                if subtitle_override is not None
+                else (
+                    "Статусы, сроки, нагрузка подрядчиков и возможные штрафы"
+                )
             )
         )
         for widget in self.protocol_analytics_rows.winfo_children():
@@ -8258,14 +9004,23 @@ class FieldNoteApp(tk.Tk):
             total_fines_text += "*"
         average_shift = analytics["average_shift_days"]
         summary_values = (
-            ("Всего задач", analytics["task_count"]),
-            ("Актуальные задачи", analytics["active_task_count"]),
+            (
+                "Всего задач",
+                analytics["task_count"],
+            ),
+            (
+                "Актуальные задачи",
+                analytics["active_task_count"],
+            ),
             (
                 "Средний сдвиг срока",
                 f"{average_shift:.1f} дн. / "
                 f'{analytics["average_shift_months"]:.1f} мес.',
             ),
-            ("Возможные штрафы", total_fines_text),
+            (
+                "Возможные штрафы",
+                total_fines_text,
+            ),
         )
         for column, (label, value) in enumerate(summary_values):
             card = tk.Frame(
@@ -8289,7 +9044,8 @@ class FieldNoteApp(tk.Tk):
                 background=COLORS["surface_alt"],
                 foreground=COLORS["text"],
                 font=("Segoe UI", 18, "bold"),
-            ).pack(anchor="w")
+                anchor="w",
+            ).pack(fill="x")
             tk.Label(
                 card,
                 text=label,
@@ -8419,11 +9175,11 @@ class FieldNoteApp(tk.Tk):
                 )
             )
             neutral_style = (COLORS["surface"], COLORS["text"])
-            colored_text = "#1E293B"
-            workload_style = ("#E2E9F7", colored_text)
-            failure_style = ("#F0DBE1", colored_text)
-            clear_style = ("#E2EEE8", colored_text)
-            shift_style = ("#F1E3C8", colored_text)
+            colored_text = COLORS["text"]
+            workload_style = ("#2A3857", colored_text)
+            failure_style = ("#392B35", colored_text)
+            clear_style = ("#263A35", colored_text)
+            shift_style = ("#3B3428", colored_text)
             failed_style = failure_style if not_completed else clear_style
             shifted_style = shift_style if shifted_count else clear_style
             average_style = (
@@ -8505,6 +9261,8 @@ class FieldNoteApp(tk.Tk):
         self.protocol_analytics_canvas.configure(
             scrollregion=self.protocol_analytics_canvas.bbox("all")
         )
+        if is_general_analytics:
+            self.protocol_analytics_export_button.configure(state="normal")
         return True
 
     def _export_protocol_analytics_pdf(self):
@@ -8518,13 +9276,30 @@ class FieldNoteApp(tk.Tk):
             )
             return
 
-        number = str(snapshot.get("protocol_number") or "").strip() or "без_номера"
-        date = str(snapshot.get("protocol_date") or "").strip() or "без_даты"
-        initial_name = re.sub(
-            r'[<>:"/\\|?*]+',
-            "_",
-            f"Аналитика по протоколу №{number} от {date}",
+        is_general_analytics = getattr(
+            self,
+            "protocol_analytics_is_general",
+            False,
         )
+        if is_general_analytics:
+            report_title = self.protocol_analytics_pdf_title
+            report_subtitle = self.protocol_analytics_pdf_subtitle
+            initial_name = f"{report_title} · {report_subtitle}"
+        else:
+            number = (
+                str(snapshot.get("protocol_number") or "").strip()
+                or "без_номера"
+            )
+            date = (
+                str(snapshot.get("protocol_date") or "").strip()
+                or "без_даты"
+            )
+            report_title = (
+                f"Аналитика по протоколу №{number} от {date}г."
+            )
+            report_subtitle = ""
+            initial_name = f"Аналитика по протоколу №{number} от {date}"
+        initial_name = re.sub(r'[<>:"/\\|?*]+', "_", initial_name)
         selected_path = filedialog.asksaveasfilename(
             parent=self,
             title="Экспорт аналитики в PDF",
@@ -8540,7 +9315,12 @@ class FieldNoteApp(tk.Tk):
             export_path = export_path.with_suffix(".pdf")
         try:
             export_path.write_bytes(
-                self._create_protocol_analytics_pdf(snapshot, analytics)
+                self._create_protocol_analytics_pdf(
+                    snapshot,
+                    analytics,
+                    report_title=report_title,
+                    report_subtitle=report_subtitle,
+                )
             )
         except (OSError, ValueError) as error:
             messagebox.showerror(
@@ -8623,7 +9403,12 @@ class FieldNoteApp(tk.Tk):
             )
             return
 
-        palette = ("#7C9CF5", "#34D399", "#FBBF24", "#F87171")
+        palette = (
+            COLORS["accent"],
+            "#C5A15F",
+            "#B8757C",
+            "#58A892",
+        )
         start_angle = 90
         diameter = min(144, max(96, int(width * 0.4)))
         radius = diameter // 2
@@ -9270,6 +10055,8 @@ class FieldNoteApp(tk.Tk):
             elif page_name == "protocol_analytics":
                 if not self._refresh_protocol_analytics():
                     return
+            elif page_name == "analytics":
+                self._refresh_general_analytics()
             page_key = internal_pages.get(page_name, page_name)
             page = self.empty_pages[page_key]
             page.grid()
@@ -10248,15 +11035,126 @@ class FieldNoteApp(tk.Tk):
         content = tk.Frame(
             popup,
             background=COLORS["surface"],
-            padx=10,
-            pady=10,
+            padx=8,
+            pady=6,
         )
         content.pack(padx=1, pady=1)
+        calendar_body = ttk.Frame(content, style="Surface.TFrame")
+        calendar_body.grid(
+            row=2,
+            column=0,
+            columnspan=7,
+            sticky="ew",
+        )
+        calendar_body.columnconfigure(0, weight=1)
+        calendar_canvas = tk.Canvas(
+            calendar_body,
+            background=COLORS["surface"],
+            highlightthickness=0,
+            borderwidth=0,
+            width=280,
+        )
+        calendar_canvas.grid(row=0, column=0, sticky="nsew")
+        calendar_scrollbar = ttk.Scrollbar(
+            calendar_body,
+            orient="vertical",
+            command=calendar_canvas.yview,
+            style="FieldNote.Vertical.TScrollbar",
+        )
+        calendar_canvas.configure(
+            yscrollcommand=calendar_scrollbar.set,
+        )
+        calendar_grid = tk.Frame(
+            calendar_canvas,
+            background=COLORS["surface"],
+        )
+        calendar_window = calendar_canvas.create_window(
+            (0, 0),
+            window=calendar_grid,
+            anchor="nw",
+        )
+        calendar_grid.bind(
+            "<Configure>",
+            lambda _event: calendar_canvas.configure(
+                scrollregion=calendar_canvas.bbox("all")
+            ),
+        )
+        calendar_canvas.bind(
+            "<Configure>",
+            lambda event: calendar_canvas.itemconfigure(
+                calendar_window,
+                width=event.width,
+            ),
+        )
+
+        def scroll_calendar(event):
+            if getattr(event, "num", None) == 4:
+                direction = -1
+            elif getattr(event, "num", None) == 5:
+                direction = 1
+            else:
+                direction = -1 if event.delta > 0 else 1
+            calendar_canvas.yview_scroll(direction * 3, "units")
+            return "break"
+
+        calendar_canvas.bind("<MouseWheel>", scroll_calendar, add="+")
+        calendar_canvas.bind("<Button-4>", scroll_calendar, add="+")
+        calendar_canvas.bind("<Button-5>", scroll_calendar, add="+")
 
         month_names = (
             "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
             "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
         )
+        title_bar = tk.Frame(content, background=COLORS["surface"])
+        title_bar.grid(row=0, column=0, columnspan=7, sticky="ew")
+        for column in range(7):
+            title_bar.grid_columnconfigure(column, weight=1)
+        tk.Button(
+            title_bar,
+            text="‹",
+            command=lambda: move_month(-1),
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 12),
+            padx=8,
+            cursor="hand2",
+        ).grid(row=0, column=0, sticky="w")
+        month_title = tk.Label(
+            title_bar,
+            text="",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        month_title.grid(row=0, column=1, columnspan=5)
+        tk.Button(
+            title_bar,
+            text="›",
+            command=lambda: move_month(1),
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 12),
+            padx=8,
+            cursor="hand2",
+        ).grid(row=0, column=6, sticky="e")
+
+        weekdays = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+        for column, weekday in enumerate(weekdays):
+            tk.Label(
+                content,
+                text=weekday,
+                background=COLORS["surface"],
+                foreground=COLORS["muted"],
+                font=("Segoe UI", 8, "bold"),
+                width=4,
+                pady=4,
+            ).grid(row=1, column=column)
 
         def move_month(offset):
             month = displayed_month[0]
@@ -10285,67 +11183,21 @@ class FieldNoteApp(tk.Tk):
             close_popup()
 
         def render_month():
-            for child in content.winfo_children():
+            for child in calendar_grid.winfo_children():
                 child.destroy()
 
-            title_bar = tk.Frame(content, background=COLORS["surface"])
-            title_bar.grid(row=0, column=0, columnspan=7, sticky="ew")
-            for column in range(7):
-                title_bar.grid_columnconfigure(column, weight=1)
-            tk.Button(
-                title_bar,
-                text="‹",
-                command=lambda: move_month(-1),
-                background=COLORS["surface_alt"],
-                foreground=COLORS["text"],
-                activebackground=COLORS["border"],
-                borderwidth=0,
-                relief="flat",
-                font=("Segoe UI", 12),
-                padx=8,
-                cursor="hand2",
-            ).grid(row=0, column=0, sticky="w")
-            tk.Label(
-                title_bar,
+            month_title.configure(
                 text=(
                     f"{month_names[displayed_month[0].month - 1]} "
                     f"{displayed_month[0].year}"
-                ),
-                background=COLORS["surface"],
-                foreground=COLORS["text"],
-                font=("Segoe UI", 10, "bold"),
-            ).grid(row=0, column=1, columnspan=5)
-            tk.Button(
-                title_bar,
-                text="›",
-                command=lambda: move_month(1),
-                background=COLORS["surface_alt"],
-                foreground=COLORS["text"],
-                activebackground=COLORS["border"],
-                borderwidth=0,
-                relief="flat",
-                font=("Segoe UI", 12),
-                padx=8,
-                cursor="hand2",
-            ).grid(row=0, column=6, sticky="e")
-
-            weekdays = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
-            for column, weekday in enumerate(weekdays):
-                tk.Label(
-                    content,
-                    text=weekday,
-                    background=COLORS["surface"],
-                    foreground=COLORS["muted"],
-                    font=("Segoe UI", 8, "bold"),
-                    width=4,
-                    pady=8,
-                ).grid(row=1, column=column)
+                )
+            )
 
             weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(
                 displayed_month[0].year,
                 displayed_month[0].month,
             )
-            for week_index, week in enumerate(weeks, start=2):
+            for week_index, week in enumerate(weeks):
                 for column, day in enumerate(week):
                     if not day:
                         continue
@@ -10354,8 +11206,8 @@ class FieldNoteApp(tk.Tk):
                         and displayed_month[0].month == datetime.now().month
                         and day == datetime.now().day
                     )
-                    tk.Button(
-                        content,
+                    day_button = tk.Button(
+                        calendar_grid,
                         text=str(day),
                         command=lambda value=day: choose_day(value),
                         background=(
@@ -10371,14 +11223,45 @@ class FieldNoteApp(tk.Tk):
                         relief="flat",
                         font=("Segoe UI", 9),
                         width=3,
-                        pady=5,
+                        pady=2,
                         cursor="hand2",
-                    ).grid(
+                    )
+                    day_button.grid(
                         row=week_index,
                         column=column,
                         padx=2,
-                        pady=2,
+                        pady=1,
                     )
+                    for sequence in (
+                        "<MouseWheel>",
+                        "<Button-4>",
+                        "<Button-5>",
+                    ):
+                        day_button.bind(
+                            sequence,
+                            scroll_calendar,
+                            add="+",
+                        )
+
+            calendar_grid.update_idletasks()
+            if len(weeks) > 5:
+                visible_height = calendar_grid.grid_bbox(
+                    0,
+                    0,
+                    6,
+                    4,
+                )[3]
+                calendar_canvas.configure(height=visible_height)
+                calendar_scrollbar.grid(row=0, column=1, sticky="ns")
+            else:
+                calendar_canvas.configure(
+                    height=calendar_grid.winfo_reqheight(),
+                )
+                calendar_scrollbar.grid_remove()
+            calendar_canvas.configure(
+                scrollregion=calendar_canvas.bbox("all"),
+            )
+            calendar_canvas.yview_moveto(0)
 
         render_month()
         popup.update_idletasks()
@@ -10523,6 +11406,26 @@ class FieldNoteApp(tk.Tk):
                 if clear_placeholder:
                     clear_placeholder()
 
+            if (
+                isinstance(entry, ttk.Combobox)
+                and entry.cget("state") == "readonly"
+            ):
+                values = entry.cget("values")
+                if isinstance(values, str):
+                    values = self.tk.splitlist(values)
+                pasted_value = text.strip().casefold()
+                selected_index = next(
+                    (
+                        index for index, value in enumerate(values)
+                        if str(value).strip().casefold() == pasted_value
+                    ),
+                    None,
+                )
+                if selected_index is None:
+                    return "break"
+                entry.current(selected_index)
+                entry.event_generate("<<ComboboxSelected>>")
+
             input_validator = getattr(
                 entry,
                 "_fieldnote_input_validator",
@@ -10547,7 +11450,13 @@ class FieldNoteApp(tk.Tk):
                 if not input_validator(candidate):
                     return "break"
 
-            if not paste_validator:
+            if (
+                not paste_validator
+                and not (
+                    isinstance(entry, ttk.Combobox)
+                    and entry.cget("state") == "readonly"
+                )
+            ):
                 if isinstance(entry, tk.Text):
                     selection = entry.tag_ranges("sel")
                     if selection:
@@ -10566,6 +11475,13 @@ class FieldNoteApp(tk.Tk):
             )
             return "break"
 
+        def paste_from_control_key(event):
+            key = event.keysym.casefold()
+            keycode = getattr(event, "keycode", None)
+            if keycode == 86 or key in ("v", "м", "cyrillic_em"):
+                return paste(event)
+            return None
+
         entry._fieldnote_paste_callback = paste
         entry.bind("<Control-KeyPress-v>", paste)
         entry.bind("<Control-KeyPress-V>", paste)
@@ -10573,6 +11489,11 @@ class FieldNoteApp(tk.Tk):
         entry.bind("<Control-KeyPress-М>", paste)
         entry.bind("<Control-Shift-KeyPress-v>", paste)
         entry.bind("<Control-Shift-KeyPress-V>", paste)
+        entry.bind(
+            "<Control-KeyPress>",
+            paste_from_control_key,
+            add="+",
+        )
         entry.bind("<Shift-KeyPress-Insert>", paste)
         entry.bind(
             "<<Paste>>",
@@ -11513,7 +12434,7 @@ class FieldNoteApp(tk.Tk):
                 for column, cell in enumerate(basis_cells, start=1):
                     cell.font = base_font
                     cell.alignment = Alignment(
-                        horizontal="left" if column == 2 else "center",
+                        horizontal="justify" if column == 2 else "center",
                         vertical="center",
                         wrap_text=True,
                     )
@@ -11587,7 +12508,7 @@ class FieldNoteApp(tk.Tk):
                 cell.border = cell_border
                 cell.alignment = Alignment(
                     horizontal=(
-                        "left" if column == 1 else "center"
+                        "justify" if column == 1 else "center"
                     ),
                     vertical="center",
                     wrap_text=True,
@@ -11707,6 +12628,18 @@ class FieldNoteApp(tk.Tk):
         worksheet.oddFooter.right.font = "Times New Roman"
         appendix_tasks = snapshot.get("appendix_tasks", [])
         if appendix_tasks:
+            appendix_organizations = [
+                _format_protocol_appendix_organizations(task)
+                for task in appendix_tasks
+            ]
+            appendix_widths = (
+                PROTOCOL_APPENDIX_ALL_CONTRACTORS_WIDTHS
+                if all(
+                    organization == "Подрядчикам"
+                    for organization in appendix_organizations
+                )
+                else PROTOCOL_TASK_TABLE_WIDTHS
+            )
             appendix_worksheet = workbook.create_sheet("Приложение")
             appendix_worksheet.sheet_view.showGridLines = False
             appendix_worksheet.sheet_view.view = "pageBreakPreview"
@@ -11819,16 +12752,22 @@ class FieldNoteApp(tk.Tk):
             appendix_header_row, appendix_header_cells = (
                 append_segmented_row(
                     PROTOCOL_APPENDIX_TABLE_HEADERS,
-                    PROTOCOL_TASK_TABLE_WIDTHS,
+                    appendix_widths,
                     sheet=appendix_worksheet,
+                )
+            )
+            header_lines = max(
+                estimate_wrapped_lines(header, appendix_widths[column])
+                for column, header in enumerate(
+                    PROTOCOL_APPENDIX_TABLE_HEADERS
                 )
             )
             appendix_worksheet.row_dimensions[
                 appendix_header_row
-            ].height = 34
+            ].height = max(34, header_lines * 12 + 6)
             apply_segmented_borders(
                 appendix_header_row,
-                PROTOCOL_TASK_TABLE_WIDTHS,
+                appendix_widths,
                 sheet=appendix_worksheet,
             )
             for cell in appendix_header_cells:
@@ -11844,20 +12783,23 @@ class FieldNoteApp(tk.Tk):
                     wrap_text=True,
                 )
 
-            for index, task in enumerate(appendix_tasks, start=1):
+            for index, (task, organizations) in enumerate(
+                zip(appendix_tasks, appendix_organizations),
+                start=1,
+            ):
                 row_number, cells = append_segmented_row(
                     [
                         str(index),
                         task.get("content", ""),
-                        _format_protocol_appendix_organizations(task),
+                        organizations,
                         "Постоянно",
                     ],
-                    PROTOCOL_TASK_TABLE_WIDTHS,
+                    appendix_widths,
                     sheet=appendix_worksheet,
                 )
                 apply_segmented_borders(
                     row_number,
-                    PROTOCOL_TASK_TABLE_WIDTHS,
+                    appendix_widths,
                     sheet=appendix_worksheet,
                 )
                 row_lines = 1
@@ -11874,7 +12816,7 @@ class FieldNoteApp(tk.Tk):
                     cell.border = cell_border
                     cell.alignment = Alignment(
                         horizontal=(
-                            "left" if column == 1 else "center"
+                            "justify" if column == 1 else "center"
                         ),
                         vertical="center",
                         wrap_text=True,
@@ -11883,7 +12825,11 @@ class FieldNoteApp(tk.Tk):
                         row_lines,
                         estimate_wrapped_lines(
                             cell.value or "",
-                            PROTOCOL_TASK_TABLE_WIDTHS[column],
+                            (
+                                max(1, appendix_widths[column] * 2 // 3)
+                                if column == 1
+                                else appendix_widths[column]
+                            ),
                         ),
                     )
                 appendix_worksheet.row_dimensions[row_number].height = max(
@@ -12137,7 +13083,7 @@ class FieldNoteApp(tk.Tk):
                 basis_table_rows.append(
                     [
                         paragraph(str(index), centered_style),
-                        paragraph(task.get("content", ""), left_style),
+                        paragraph(task.get("content", ""), justified_style),
                         paragraph(task.get("responsible", ""), centered_style),
                         paragraph(task.get("due_date", ""), centered_style),
                         paragraph(task.get("status", ""), centered_style),
@@ -12198,7 +13144,7 @@ class FieldNoteApp(tk.Tk):
             table_rows.append(
                 [
                     paragraph(index, centered_style),
-                    paragraph(task.get("content", ""), left_style),
+                    paragraph(task.get("content", ""), justified_style),
                     paragraph(
                         "\n".join(
                             value
@@ -12251,22 +13197,39 @@ class FieldNoteApp(tk.Tk):
                     for value in appendix_headers
                 ]
             ]
-            for index, task in enumerate(appendix_tasks, start=1):
+            appendix_organizations = [
+                _format_protocol_appendix_organizations(task)
+                for task in appendix_tasks
+            ]
+            appendix_relative_widths = (
+                PROTOCOL_APPENDIX_ALL_CONTRACTORS_WIDTHS
+                if all(
+                    organization == "Подрядчикам"
+                    for organization in appendix_organizations
+                )
+                else (7, 36, 40, 17)
+            )
+            appendix_width_scale = (
+                available_width / sum(appendix_relative_widths)
+            )
+            for index, (task, organizations) in enumerate(
+                zip(appendix_tasks, appendix_organizations),
+                start=1,
+            ):
                 appendix_rows.append(
                     [
                         paragraph(index, centered_style),
-                        paragraph(task.get("content", ""), justified_style),
                         paragraph(
-                            _format_protocol_appendix_organizations(task),
+                            task.get("content", ""),
+                            justified_style,
+                        ),
+                        paragraph(
+                            organizations,
                             appendix_organization_style,
                         ),
                         paragraph("Постоянно", centered_style),
                     ]
                 )
-            appendix_relative_widths = (7, 36, 40, 17)
-            appendix_width_scale = (
-                available_width / sum(appendix_relative_widths)
-            )
             appendix_table = Table(
                 appendix_rows,
                 colWidths=[
@@ -12277,20 +13240,19 @@ class FieldNoteApp(tk.Tk):
                 hAlign="LEFT",
                 splitByRow=1,
             )
-            appendix_table.setStyle(
-                TableStyle([
-                    ("GRID", (0, 0), (-1, -1), 0.6, colors.black),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 3),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 3),
-                    ("TOPPADDING", (0, 0), (-1, -1), 2),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-                ])
-            )
+            appendix_table_style = [
+                ("GRID", (0, 0), (-1, -1), 0.6, colors.black),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                ("TOPPADDING", (0, 0), (-1, -1), 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ]
+            appendix_table.setStyle(TableStyle(appendix_table_style))
             appendix_story.extend([
                 PageBreak(),
                 *appendix_header_story,
-                Spacer(1, 21),
+                Spacer(1, 6),
                 paragraph("ПОСТОЯННЫЕ ЗАДАЧИ:", bold_style),
                 appendix_table,
             ])
@@ -12380,8 +13342,7 @@ class FieldNoteApp(tk.Tk):
                 TableStyle(acknowledgment_table_style)
             )
             acknowledgment_story.append(acknowledgment_table)
-        if acknowledgment_story:
-            story.append(KeepTogether(acknowledgment_story))
+        story.extend(acknowledgment_story)
         story.extend(appendix_story)
 
         class NumberedCanvas(Canvas):
@@ -12415,7 +13376,12 @@ class FieldNoteApp(tk.Tk):
         return output.getvalue()
 
     @staticmethod
-    def _create_protocol_analytics_pdf(snapshot, analytics):
+    def _create_protocol_analytics_pdf(
+        snapshot,
+        analytics,
+        report_title=None,
+        report_subtitle="",
+    ):
         font_path = Path("C:/Windows/Fonts/arial.ttf")
         bold_font_path = Path("C:/Windows/Fonts/arialbd.ttf")
         if not font_path.is_file():
@@ -12433,6 +13399,17 @@ class FieldNoteApp(tk.Tk):
         margin = 12 * mm
         available_width = page_size[0] - 2 * margin
         output = BytesIO()
+        protocol_number = str(snapshot.get("protocol_number") or "—")
+        protocol_date = str(snapshot.get("protocol_date") or "—")
+        report_title = report_title or (
+            f"Аналитика по протоколу №{protocol_number} "
+            f"от {protocol_date}г."
+        )
+        document_title = (
+            f"{report_title} · {report_subtitle}"
+            if report_subtitle
+            else report_title
+        )
         document = SimpleDocTemplate(
             output,
             pagesize=page_size,
@@ -12440,11 +13417,7 @@ class FieldNoteApp(tk.Tk):
             leftMargin=margin,
             topMargin=10 * mm,
             bottomMargin=12 * mm,
-            title=(
-                f"Аналитика по протоколу №"
-                f"{snapshot.get('protocol_number', '')} "
-                f"от {snapshot.get('protocol_date', '')}"
-            ),
+            title=document_title,
         )
         base_styles = getSampleStyleSheet()
         title_style = ParagraphStyle(
@@ -12504,22 +13477,20 @@ class FieldNoteApp(tk.Tk):
             textColor=colors.HexColor("#475569"),
         )
 
-        protocol_number = str(snapshot.get("protocol_number") or "—")
-        protocol_date = str(snapshot.get("protocol_date") or "—")
         story = [
-            Paragraph(
-                escape(
-                    f"Аналитика по протоколу №{protocol_number} "
-                    f"от {protocol_date}г."
-                ),
-                title_style,
-            ),
-            Paragraph(
-                f"Дата экспорта: {datetime.now().strftime('%d.%m.%Y')}",
-                cell_style,
-            ),
-            Spacer(1, 8),
+            Paragraph(escape(report_title), title_style),
         ]
+        if report_subtitle:
+            story.append(Paragraph(escape(report_subtitle), cell_style))
+        story.extend(
+            [
+                Paragraph(
+                    f"Дата экспорта: {datetime.now().strftime('%d.%m.%Y')}",
+                    cell_style,
+                ),
+                Spacer(1, 8),
+            ]
+        )
         total_fines = f'{analytics["total_fines"]:,.2f} ₽'.replace(",", " ")
         if not analytics["fines_complete"]:
             total_fines += " (неполный расчёт)"
@@ -12592,7 +13563,7 @@ class FieldNoteApp(tk.Tk):
             bar_area = max(28, drawing_width - bar_x - 30)
             max_count = max(max(count for _, count in rows), 1)
             row_height = (height - 12) / len(rows)
-            bar_color = colors.HexColor("#7188B8")
+            bar_color = colors.HexColor("#9DAFD4")
             for index, (label, count) in enumerate(rows):
                 y = height - (index + 1) * row_height + row_height / 2
                 label_text = str(label)
@@ -12662,10 +13633,10 @@ class FieldNoteApp(tk.Tk):
                 return drawing
 
             palette = (
-                colors.HexColor("#7188B8"),
-                colors.HexColor("#69A99A"),
-                colors.HexColor("#B39A6A"),
-                colors.HexColor("#9583AD"),
+                colors.HexColor("#9DAFD4"),
+                colors.HexColor("#E6D28F"),
+                colors.HexColor("#C28B91"),
+                colors.HexColor("#79B3A1"),
             )
             radius = min(52, height * 0.34, drawing_width * 0.17)
             center_x = radius + 12
