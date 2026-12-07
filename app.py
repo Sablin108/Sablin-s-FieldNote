@@ -6,6 +6,7 @@ from pathlib import Path
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from urllib import error, request
+from urllib.parse import urlencode
 from html import escape
 from io import BytesIO
 from copy import copy, deepcopy
@@ -14,9 +15,12 @@ import ctypes
 import math
 import re
 import queue
+import uuid
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 
+from PIL import Image, ImageDraw, ImageFont
 from openpyxl import Workbook
 from openpyxl.cell.cell import MergedCell
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -149,6 +153,37 @@ def _analytics_protocols_for_period(
     return selected, description
 
 
+def _deduplicate_analytics_basis_tasks(protocols):
+    deduplicated_tasks = []
+    seen_tasks = set()
+    for protocol in sorted(protocols, key=lambda item: item["id"], reverse=True):
+        for task in protocol["snapshot"].get("basis_tasks", []):
+            if not isinstance(task, dict):
+                continue
+            identity = (
+                re.sub(
+                    r"\s+",
+                    " ",
+                    str(task.get("content") or "").strip(),
+                ).casefold(),
+                re.sub(
+                    r"\s+",
+                    " ",
+                    str(task.get("organization") or "").strip(),
+                ).casefold(),
+                re.sub(
+                    r"\s+",
+                    " ",
+                    str(task.get("responsible") or "").strip(),
+                ).casefold(),
+            )
+            if identity in seen_tasks:
+                continue
+            seen_tasks.add(identity)
+            deduplicated_tasks.append(dict(task))
+    return deduplicated_tasks
+
+
 CONTRACTOR_EXPORT_HEADERS = (
     "ИНН",
     "Наименование организации",
@@ -203,6 +238,7 @@ COLORS = {
 
 DB_PATH = Path(__file__).resolve().parent / "fieldnote.db"
 API_KEY_PATH = Path(__file__).resolve().parent / ".dadata_api_key"
+TELEGRAM_SETTINGS_PATH = Path(__file__).resolve().parent / ".telegram_settings"
 
 
 def _protocol_analytics_data(snapshot, settings=None, contractors=None):
@@ -224,7 +260,12 @@ def _protocol_analytics_data(snapshot, settings=None, contractors=None):
 
     settings = settings or {}
     contractors = contractors or {}
-    basis_tasks = get_items("basis_tasks")
+    raw_basis_tasks = get_items("basis_tasks")
+    basis_tasks = (
+        get_items("analytics_basis_tasks")
+        if "analytics_basis_tasks" in snapshot
+        else raw_basis_tasks
+    )
     absent_organizations = snapshot.get("absent_organizations", [])
     if not isinstance(absent_organizations, list) or any(
         not isinstance(name, str) for name in absent_organizations
@@ -383,7 +424,6 @@ def _protocol_analytics_data(snapshot, settings=None, contractors=None):
         task_fine_text = "—"
         if status == "Не выполнено":
             contractor_metrics[organization]["not_completed"] += 1
-            fine_metrics[organization]["not_completed_count"] += 1
             profile = get_profile(organization)
             if profile and profile.get("is_our_organization"):
                 task_fine_text = "Не применяется к своей организации"
@@ -394,10 +434,7 @@ def _protocol_analytics_data(snapshot, settings=None, contractors=None):
                 )
                 if rate is None:
                     task_fine_text = "Не рассчитано"
-                    fine_metrics[organization]["issues"].append(issue)
-                    unresolved_fines.append(f"{organization}: {issue}")
                 else:
-                    fine_metrics[organization]["task_fine"] += rate
                     task_fine_text = f"{rate:,.2f} ₽".replace(",", " ")
         task_rows.append(
             (
@@ -412,6 +449,41 @@ def _protocol_analytics_data(snapshot, settings=None, contractors=None):
                 task_fine_text,
             )
         )
+
+    for task in raw_basis_tasks:
+        organization = value_or_default(
+            task.get("organization"),
+            "Не указана",
+        )
+        status = value_or_default(
+            str(task.get("status") or "").splitlines()[0],
+            "Не указан",
+        )
+        if status != "Не выполнено":
+            continue
+        metrics = fine_metrics.setdefault(
+            organization,
+            {
+                "absence_count": 0,
+                "not_completed_count": 0,
+                "absence_fine": Decimal("0"),
+                "task_fine": Decimal("0"),
+                "issues": [],
+            },
+        )
+        metrics["not_completed_count"] += 1
+        profile = get_profile(organization)
+        if profile and profile.get("is_our_organization"):
+            continue
+        rate, issue = get_fine_rate(
+            "fine_task_delay",
+            get_contract_date(task, profile),
+        )
+        if rate is None:
+            metrics["issues"].append(issue)
+            unresolved_fines.append(f"{organization}: {issue}")
+        else:
+            metrics["task_fine"] += rate
 
     for organization in dict.fromkeys(
         name.strip() for name in absent_organizations if name.strip()
@@ -499,13 +571,22 @@ def _protocol_analytics_data(snapshot, settings=None, contractors=None):
     average_shift_days = (
         sum(shift_values) / len(shift_values) if shift_values else 0
     )
+    completed_task_count = sum(
+        1 for row in task_rows if row[4] == "Выполнено"
+    )
+    task_count = len(basis_tasks)
+    completion_percentage = (
+        completed_task_count * 100 / task_count if task_count else 0
+    )
     return {
         "task_rows": task_rows,
         "contractor_rows": contractor_rows,
         "fine_rows": fine_rows,
         "category_rows": list(category_counts.items()),
         "status_rows": status_rows,
-        "task_count": len(basis_tasks),
+        "task_count": task_count,
+        "completed_task_count": completed_task_count,
+        "completion_percentage": completion_percentage,
         "active_task_count": sum(
             1 for row in task_rows if row[4] != "Выполнено"
         ),
@@ -519,6 +600,63 @@ def _protocol_analytics_data(snapshot, settings=None, contractors=None):
         "fines_complete": not unresolved_fines,
         "unresolved_fines": list(dict.fromkeys(unresolved_fines)),
     }
+
+
+def _load_protocol_analytics_data(snapshot):
+    with sqlite3.connect(DB_PATH) as connection:
+        settings = dict(
+            connection.execute(
+                "SELECT key, value FROM object_settings"
+            ).fetchall()
+        )
+        contractor_records = connection.execute(
+            """
+            SELECT id, organization_name, contract_number,
+                   contract_date, is_our_organization
+            FROM contractors
+            """
+        ).fetchall()
+        additional_contracts = connection.execute(
+            """
+            SELECT contractor_id, contract_number, contract_date
+            FROM contractor_contracts
+            """
+        ).fetchall()
+    contractors = {}
+    contractors_by_id = {}
+    for (
+        contractor_id,
+        organization,
+        contract_number,
+        contract_date,
+        is_our_organization,
+    ) in contractor_records:
+        profile = {
+            "id": contractor_id,
+            "contract_date": contract_date,
+            "is_our_organization": bool(is_our_organization),
+            "contracts": (
+                [{"number": contract_number, "date": contract_date}]
+                if contract_number or contract_date
+                else []
+            ),
+        }
+        contractors[organization] = profile
+        contractors_by_id[contractor_id] = profile
+    for contractor_id, contract_number, contract_date in additional_contracts:
+        profile = contractors_by_id.get(contractor_id)
+        if profile is not None:
+            profile["contracts"].append(
+                {
+                    "number": contract_number,
+                    "date": contract_date,
+                }
+            )
+    return _protocol_analytics_data(
+        snapshot,
+        settings=settings,
+        contractors=contractors,
+    )
 
 
 def _is_valid_inn(value):
@@ -563,6 +701,540 @@ def _fetch_dadata_response(api_request):
         ValueError,
     ) as exception:
         return "request_error", str(exception)
+
+
+def _create_telegram_analytics_image(analytics):
+    font_path = Path("C:/Windows/Fonts/arial.ttf")
+    bold_font_path = Path("C:/Windows/Fonts/arialbd.ttf")
+    if not font_path.is_file():
+        raise OSError(f"Не найден шрифт для изображения: {font_path}")
+    if not bold_font_path.is_file():
+        raise OSError(f"Не найден шрифт для изображения: {bold_font_path}")
+
+    image_width = 1600
+    margin = 48
+    available_width = image_width - margin * 2
+    row_height = 58
+    antirating_rows = [
+        row for row in analytics["contractor_rows"] if row[1]
+    ][:10]
+    image_height = (
+        48
+        + 38
+        + 22
+        + 142
+        + 32
+        + 42
+        + 50
+        + max(1, len(antirating_rows)) * row_height
+        + 38
+    )
+    image = Image.new("RGB", (image_width, image_height), "#FFFFFF")
+    draw = ImageDraw.Draw(image)
+    title_font = ImageFont.truetype(str(bold_font_path), 30)
+    section_font = ImageFont.truetype(str(bold_font_path), 24)
+    metric_font = ImageFont.truetype(str(bold_font_path), 27)
+    label_font = ImageFont.truetype(str(font_path), 17)
+    table_header_font = ImageFont.truetype(str(bold_font_path), 16)
+    table_cell_font = ImageFont.truetype(str(font_path), 18)
+    table_rank_font = ImageFont.truetype(str(bold_font_path), 18)
+
+    y = 44
+    draw.text(
+        (margin, y),
+        "Сводные данные по исполнительской дисциплине",
+        fill="#172554",
+        font=title_font,
+    )
+    y += 60
+
+    total_fines = f'{analytics["total_fines"]:,.2f} ₽'.replace(",", " ")
+    if not analytics["fines_complete"]:
+        total_fines += "*"
+    completion_percentage = (
+        f'{analytics["completion_percentage"]:.1f}%'.replace(".0%", "%")
+    )
+    metrics = (
+        ("Всего задач", str(analytics["task_count"])),
+        ("Процент выполнения", completion_percentage),
+        ("Актуальные задачи", str(analytics["active_task_count"])),
+        (
+            "Средний сдвиг срока",
+            f'{analytics["average_shift_days"]:.1f} дн. / '
+            f'{analytics["average_shift_months"]:.1f} мес.',
+        ),
+        ("Возможные штрафы", total_fines),
+    )
+    card_gap = 12
+    card_width = (available_width - card_gap * 4) // 5
+    card_height = 136
+    for index, (label, value) in enumerate(metrics):
+        x = margin + index * (card_width + card_gap)
+        draw.rounded_rectangle(
+            (x, y, x + card_width, y + card_height),
+            radius=12,
+            fill="#EEF2F8",
+            outline="#CBD5E1",
+            width=2,
+        )
+        value_font = (
+            ImageFont.truetype(str(bold_font_path), 22)
+            if len(value) > 18
+            else metric_font
+        )
+        draw.text(
+            (x + 16, y + 34),
+            value,
+            fill="#263A5A",
+            font=value_font,
+        )
+        draw.text(
+            (x + 16, y + 91),
+            label,
+            fill="#475569",
+            font=label_font,
+        )
+
+    y += card_height + 34
+    draw.text(
+        (margin, y),
+        "Антирейтинг подрядчиков · нагрузка и срывы · топ-10",
+        fill="#263A5A",
+        font=section_font,
+    )
+    y += 42
+
+    column_widths = (60, 660, 205, 185, 185, 209)
+    headers = (
+        "№",
+        "Подрядчик",
+        "Актуальные задачи",
+        "Не выполнено",
+        "Сдвинуто сроков",
+        "Средний сдвиг, дн.",
+    )
+    x = margin
+    header_height = 50
+    for width, label in zip(column_widths, headers):
+        draw.rectangle(
+            (x, y, x + width, y + header_height),
+            fill="#263A5A",
+            outline="#CBD5E1",
+            width=1,
+        )
+        draw.text(
+            (x + (width - draw.textbbox((0, 0), label, font=table_header_font)[2]) // 2,
+             y + (header_height - 19) // 2),
+            label,
+            fill="#FFFFFF",
+            font=table_header_font,
+        )
+        x += width
+    y += header_height
+
+    if not antirating_rows:
+        draw.rectangle(
+            (margin, y, image_width - margin, y + row_height),
+            fill="#F8FAFC",
+            outline="#CBD5E1",
+            width=1,
+        )
+        draw.text(
+            (margin + 18, y + 18),
+            "Нет актуальных задач",
+            fill="#475569",
+            font=table_cell_font,
+        )
+    else:
+        tint_failure = "#F0DBE1"
+        tint_shift = "#F1E3C8"
+        tint_clear = "#E2EEE8"
+        tint_workload = "#E2E9F7"
+        for index, row in enumerate(antirating_rows, start=1):
+            name, active, not_completed, shifted_count, average_shift = row
+            original_name = str(name)
+            name = original_name
+            maximum_name_width = column_widths[1] - 28
+            while (
+                name
+                and draw.textbbox((0, 0), name, font=table_cell_font)[2]
+                > maximum_name_width
+            ):
+                name = name[:-1]
+            if name != original_name:
+                name = name.rstrip() + "…"
+            values = (
+                str(index),
+                name,
+                str(active),
+                str(not_completed),
+                str(shifted_count),
+                f"{average_shift:.1f}" if shifted_count else "—",
+            )
+            backgrounds = (
+                "#FFFFFF" if index % 2 else "#F8FAFC",
+                "#FFFFFF" if index % 2 else "#F8FAFC",
+                tint_workload,
+                tint_failure if not_completed else tint_clear,
+                tint_shift if shifted_count else tint_clear,
+                (
+                    tint_failure
+                    if average_shift > 30
+                    else tint_shift
+                    if average_shift > 0
+                    else tint_clear
+                ),
+            )
+            x = margin
+            for column, (width, value, background) in enumerate(
+                zip(column_widths, values, backgrounds)
+            ):
+                draw.rectangle(
+                    (x, y, x + width, y + row_height),
+                    fill=background,
+                    outline="#CBD5E1",
+                    width=1,
+                )
+                font = table_rank_font if column == 0 else table_cell_font
+                bounds = draw.textbbox((0, 0), value, font=font)
+                if column == 1:
+                    draw.text(
+                        (x + 14, y + (row_height - (bounds[3] - bounds[1])) // 2),
+                        value,
+                        fill="#1E293B",
+                        font=font,
+                    )
+                else:
+                    draw.text(
+                        (
+                            x + (width - (bounds[2] - bounds[0])) // 2,
+                            y + (row_height - (bounds[3] - bounds[1])) // 2,
+                        ),
+                        value,
+                        fill="#1E293B",
+                        font=font,
+                    )
+                x += width
+            y += row_height
+
+    output = BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
+def _telegram_api_request(bot_token, method, payload, content_type):
+    api_request = request.Request(
+        f"https://api.telegram.org/bot{bot_token}/{method}",
+        data=payload,
+        headers={"Content-Type": content_type},
+    )
+    try:
+        with request.urlopen(api_request, timeout=20) as response:
+            response_body = response.read()
+    except error.HTTPError as exception:
+        try:
+            result = json.loads(exception.read().decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            result = {}
+        description = (
+            result.get("description")
+            if isinstance(result, dict)
+            else None
+        )
+        if description:
+            description = str(description).replace(bot_token, "[скрыт]")
+            return "error", f"Telegram: {description}"
+        return "error", f"Telegram вернул HTTP {exception.code}."
+    except error.URLError as exception:
+        reason = str(exception.reason).replace(bot_token, "[скрыт]")
+        return "error", f"Не удалось подключиться к Telegram: {reason}"
+    except (TimeoutError, OSError, HTTPException) as exception:
+        reason = str(exception).replace(bot_token, "[скрыт]")
+        return "error", f"Ошибка подключения к Telegram: {reason}"
+
+    try:
+        result = json.loads(response_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "error", "Telegram вернул ответ в неизвестном формате."
+    if not isinstance(result, dict):
+        return "error", "Telegram вернул ответ в неизвестном формате."
+    if not result.get("ok"):
+        description = str(result.get("description") or "неизвестная ошибка")
+        description = description.replace(bot_token, "[скрыт]")
+        return "error", f"Telegram: {description}"
+    return "success", result.get("result")
+
+
+TELEGRAM_WORK_TYPE_NAMES = (
+    "Проектно-изыскательские и документальные работы (ПИР и ИД)",
+    "Лифты и вертикальный транспорт",
+    "Наружные инженерные сети (НВК, ТС, НЭС)",
+    "Внутренние инженерные сети (ОВиК, ВК, ЭОМ, СС, АПС)",
+    "Фасадные, кровельные работы и остекление (тепловой контур)",
+    "Отделочные работы (черновая и чистовая)",
+    "Общестроительные работы (нулевой цикл, монолит, кладка, МК)",
+    "Благоустройство территории и дорожные работы",
+    "Вспомогательные, подготовительные работы и аренда спецтехники",
+)
+
+
+def _telegram_contract_subject(task):
+    def subject_from_contract_text(value):
+        for line in str(value or "").splitlines():
+            line = line.strip()
+            subject_start = line.find(" (")
+            if (
+                line.startswith("№")
+                and subject_start > 0
+                and line.endswith(")")
+            ):
+                return line[subject_start + 2:-1].strip()
+        return ""
+
+    subject = str(task.get("contract_subject") or "").strip()
+    if subject:
+        return subject
+    contract = str(task.get("contract") or "").strip()
+    subject = subject_from_contract_text(contract)
+    if subject:
+        return subject
+    if contract and not contract.startswith("№"):
+        return contract
+    return subject_from_contract_text(task.get("responsible"))
+
+
+def _classify_telegram_work_type(subject):
+    text = re.sub(r"\s+", " ", str(subject or "").casefold())
+    text = text.replace("ё", "е")
+
+    def has(pattern):
+        return re.search(pattern, text) is not None
+
+    def nearby(first_pattern, second_pattern, distance=2):
+        words = text.split()
+        return any(
+            re.search(second_pattern, words[neighbor]) is not None
+            for index, word in enumerate(words)
+            if re.search(first_pattern, word) is not None
+            for neighbor in range(
+                max(0, index - distance),
+                min(len(words), index + distance + 1),
+            )
+        )
+
+    if has(
+        r"проектир|проектн|изыскан|геодез|геолог|экспертиз|смет|"
+        r"обследован|авторск|надзор|исполнительн|документац|паспортизац|"
+        r"\b(?:пир|ид)\b|"
+        r"исполнительн(?:ая|ую|ой)\s+документац(?:ия|ию|ии)"
+    ) or (
+        has(r"рабоч")
+        and has(r"документ|чертеж")
+    ):
+        return TELEGRAM_WORK_TYPE_NAMES[0]
+    if has(r"лифт|эскалатор|подъемник|траволатор") or (
+        has(r"шахт")
+        and nearby(r"шахт", r"лифт|эскалатор|подъемник")
+    ):
+        return TELEGRAM_WORK_TYPE_NAMES[1]
+
+    outer_networks = has(
+        r"наружн|внеплощадочн|внутриплощадочн|теплотрасс|теплосет|"
+        r"ливнев|дренаж|колодц|коллектор|врезк|транше"
+    ) or has(r"\b(?:гнб|нвк|тс|нэс)\b|\b(?:ктп|ртп|тп)\b|\bлос\b")
+    if (
+        outer_networks
+        or nearby(r"канализац", r"наружн|бытов")
+        or nearby(r"водопровод", r"наружн")
+    ):
+        return TELEGRAM_WORK_TYPE_NAMES[2]
+
+    if has(
+        r"отоплен|вентиляц|кондиционир|холодоснабж|\b(?:итп|цтп)\b|"
+        r"котельн|воздуховод|радиатор|теплоснабж|дымоудален|аспирац|"
+        r"водоснабж|водоотведен|канализац|сантехн|насосн|водомер|"
+        r"трубопровод|электр|освещ|силов|кабельн|проводк|щитов|"
+        r"\b(?:вру|грщ)\b|заземлен|молниезащит|светильник|слаботоч|"
+        r"подсветк|пожарн|сигнализац|\b(?:апс|апт)\b|\bсоуэ\b|"
+        r"пожаротушен|скуд|видеонаблюден|домофон|интернет|"
+        r"\bwi[\s-]?fi\b|\bвай[\s-]?фай\b|\bскс\b|связ|"
+        r"автоматизац|диспетчеризац|аскуэ|\b(?:овик|вк|эом|сс)\b"
+    ):
+        return TELEGRAM_WORK_TYPE_NAMES[3]
+
+    roof_work = has(r"кровл|кровельн|водосточ|парапет|наплавляем|фальц") or (
+        has(r"мембран")
+        and has(r"кровл")
+    )
+    facade_work = has(
+        r"фасад|козырек|козырьк|утеплен|остеклен|окн|оконн|"
+        r"витраж|светопрозрач|балкон|лоджи"
+    )
+    if roof_work or facade_work or (
+        has(r"керамогранит")
+        and has(r"фасад")
+    ) or (
+        has(r"штукатур")
+        and has(r"фасад|мокрый")
+    ):
+        return TELEGRAM_WORK_TYPE_NAMES[4]
+
+    if has(
+        r"штукатур|шпатлев|шпаклев|стяжк|гипсокартон|отделк|"
+        r"отделочн|покраск|окраск|малярн|обои|обойн|плитк|плиточн|"
+        r"керамогранит|ламинат|линолеум|паркет|ковролин|топпинг|"
+        r"потолк|армстронг|грильято|двер|фурнитур|плинтус|"
+        r"\b(?:гкл|гвл)\b"
+    ) or (
+        has(r"наливн")
+        and has(r"пол")
+    ) or (
+        has(r"перегородк")
+        and has(r"\b(?:гкл|гвл)\b|гипсокартон|панел")
+    ):
+        return TELEGRAM_WORK_TYPE_NAMES[5]
+
+    earthworks = has(
+        r"землян|котлован|свайн|свай|шпунт|фундамент|ростверк|"
+        r"гидроизоляц|подземн"
+    ) or (
+        has(r"разработк")
+        and has(r"грунт")
+    ) or (
+        has(r"обратн")
+        and has(r"засыпк")
+    ) or (
+        has(r"нулев")
+        and has(r"цикл")
+    )
+    structural_work = has(
+        r"монолит|бетон|армир|арматур|опалуб|перекрыт|колонн|"
+        r"пилон|диафрагм|кладк|кирпич|газобетон|пеноблок|"
+        r"керамзитобетон|пазогребн|каменн|металлоконструкц|"
+        r"ферм|балок|ангар|каркас"
+    ) or has(r"\b(?:пгп|мк|кмд|жби)\b") or (
+        has(r"сборн")
+        and has(r"железобетон")
+    ) or (
+        has(r"лестничн")
+        and nearby(r"лестничн", r"марш")
+    )
+    if earthworks or structural_work:
+        return TELEGRAM_WORK_TYPE_NAMES[6]
+
+    if has(
+        r"благоустройств|озеленен|асфальт|дорожн|тротуар|брусчатк|"
+        r"бордюр|бортов|поребрик|газон|шлагбаум|разметк"
+    ) or has(r"\bмаф\b"):
+        return TELEGRAM_WORK_TYPE_NAMES[7]
+
+    if (
+        has(r"посадк")
+        and nearby(r"посадк", r"дерев|кустар|растен")
+    ) or (
+        has(r"детск|спортивн")
+        and nearby(r"детск|спортивн", r"площадк")
+    ) or (
+        has(r"огражден")
+        and nearby(r"огражден", r"территор|забор|площадк")
+    ):
+        return TELEGRAM_WORK_TYPE_NAMES[7]
+
+    auxiliary_work = has(
+        r"демонтаж|снос|вывоз|утилизац|клининг|уборк|механизм|"
+        r"охран|пусконалад"
+    ) or has(r"\bпнр\b")
+    rental_or_temporary_work = (
+        has(r"аренд")
+        and nearby(r"аренд", r"техник|кран|лес|механизм|оборудован")
+    ) or (
+        has(r"башенн")
+        and nearby(r"башенн", r"кран")
+    ) or (
+        has(r"бытов")
+        and nearby(r"бытов", r"городк")
+    ) or (
+        has(r"временн")
+        and nearby(r"временн", r"дорог|сет|огражден")
+    ) or (
+        has(r"\bлес\w*\b")
+        and has(r"строительн|инвентарн|фасад|монтаж|аренд")
+    )
+    if auxiliary_work or rental_or_temporary_work:
+        return TELEGRAM_WORK_TYPE_NAMES[8]
+    return None
+
+
+def _telegram_work_type_counts(snapshot):
+    if not isinstance(snapshot, dict):
+        raise ValueError("Данные протокола имеют неверный формат.")
+    tasks = snapshot.get("basis_tasks", [])
+    if not isinstance(tasks, list) or any(
+        not isinstance(task, dict) for task in tasks
+    ):
+        raise ValueError("Список задач протокола имеет неверный формат.")
+
+    counts = dict.fromkeys(TELEGRAM_WORK_TYPE_NAMES, 0)
+    for task in tasks:
+        status = str(task.get("status") or "").splitlines()
+        if status and status[0].strip().casefold() == "выполнено":
+            continue
+        work_type = _classify_telegram_work_type(
+            _telegram_contract_subject(task)
+        )
+        if work_type is not None:
+            counts[work_type] += 1
+    return sorted(
+        (
+            (name, count)
+            for name, count in counts.items()
+            if count
+        ),
+        key=lambda item: -item[1],
+    )
+
+
+def _send_telegram_analytics(bot_token, chat_id, message, analytics):
+    image_bytes = _create_telegram_analytics_image(analytics)
+    message_result = _telegram_api_request(
+        bot_token,
+        "sendMessage",
+        urlencode({"chat_id": chat_id, "text": message}).encode("utf-8"),
+        "application/x-www-form-urlencoded",
+    )
+    if message_result[0] != "success":
+        return "error", f"Не удалось отправить сообщение. {message_result[1]}"
+
+    boundary = "----FieldNote" + uuid.uuid4().hex
+    boundary_bytes = boundary.encode("ascii")
+    photo_payload = b"".join(
+        (
+            b"--" + boundary_bytes + b"\r\n",
+            b'Content-Disposition: form-data; name="chat_id"\r\n\r\n',
+            chat_id.encode("utf-8") + b"\r\n",
+            b"--" + boundary_bytes + b"\r\n",
+            (
+                b'Content-Disposition: form-data; name="photo"; '
+                b'filename="analytics.png"\r\n'
+            ),
+            b"Content-Type: image/png\r\n\r\n",
+            image_bytes,
+            b"\r\n--" + boundary_bytes + b"--\r\n",
+        )
+    )
+    photo_result = _telegram_api_request(
+        bot_token,
+        "sendPhoto",
+        photo_payload,
+        f"multipart/form-data; boundary={boundary}",
+    )
+    if photo_result[0] != "success":
+        return (
+            "partial",
+            "Текст отправлен, но изображение отправить не удалось. "
+            + photo_result[1],
+        )
+    return "success", "Аналитика отправлена в Telegram."
 
 
 def _split_protocol_signatory(value):
@@ -785,14 +1457,29 @@ class _DataBlob(ctypes.Structure):
 
 
 def _protect_api_key(value):
-    return _transform_api_key(value, protect=True)
+    return _protect_local_secret(
+        value,
+        "Sablin's FieldNote Dadata API key",
+    )
 
 
 def _unprotect_api_key(value):
-    return _transform_api_key(value, protect=False)
+    return _unprotect_local_secret(value)
 
 
-def _transform_api_key(value, protect):
+def _protect_local_secret(value, description):
+    return _transform_local_secret(
+        value,
+        protect=True,
+        description=description,
+    )
+
+
+def _unprotect_local_secret(value):
+    return _transform_local_secret(value, protect=False)
+
+
+def _transform_local_secret(value, protect, description=None):
     if not hasattr(ctypes, "WinDLL"):
         raise OSError("Шифрование ключа доступно только в Windows.")
 
@@ -820,7 +1507,7 @@ def _transform_api_key(value, protect):
         ]
         succeeded = transform(
             ctypes.byref(input_blob),
-            "Sablin's FieldNote Dadata API key",
+            description,
             None,
             None,
             None,
@@ -852,7 +1539,10 @@ def _transform_api_key(value, protect):
 
     if not succeeded:
         error = ctypes.get_last_error()
-        raise OSError(error, "Не удалось обработать ключ API средствами Windows.")
+        raise OSError(
+            error,
+            "Не удалось обработать данные средствами Windows.",
+        )
 
     try:
         return ctypes.string_at(output_blob.pbData, output_blob.cbData)
@@ -943,6 +1633,8 @@ class FieldNoteApp(tk.Tk):
         self._background_results = queue.Queue()
         self._background_executor = ThreadPoolExecutor(max_workers=4)
         self._closing = False
+        self._protocol_preview_render_generation = 0
+        self._protocol_analytics_render_generation = 0
         self._organization_lookup_in_progress = set()
         self._contractor_lookup_in_progress = set()
         self._full_text_tooltip = None
@@ -4015,6 +4707,21 @@ class FieldNoteApp(tk.Tk):
             side="right",
             padx=(8, 0),
         )
+        self.protocol_preview_telegram_button = tk.Button(
+            preview_actions,
+            text="Отправить в Telegram",
+            command=self._send_protocol_analytics_to_telegram,
+            background="#229ED9",
+            foreground="#FFFFFF",
+            activebackground="#1C8FC4",
+            activeforeground="#FFFFFF",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        )
         self.protocol_preview_confirm_button = tk.Button(
             preview_actions,
             text="Опубликовать",
@@ -7074,6 +7781,7 @@ class FieldNoteApp(tk.Tk):
         self._show_protocol_preview_page(is_saved=False)
 
     def _render_protocol_snapshot(self, snapshot):
+        self._protocol_preview_render_generation += 1
         protocol_date = snapshot.get("protocol_date", "")
         number = snapshot.get("protocol_number", "")
         self.protocol_preview_organization_name.configure(
@@ -7176,27 +7884,51 @@ class FieldNoteApp(tk.Tk):
                 table=self.protocol_preview_basis_table,
                 label_collection=self.protocol_preview_basis_table_labels,
             )
-        for index, task in enumerate(
-            snapshot.get("basis_tasks", []),
-            start=1,
-        ):
-            values = (
-                str(index),
-                task.get("content", ""),
-                task.get("responsible", ""),
-                task.get("due_date", ""),
-                task.get("status", ""),
+        basis_tasks = snapshot.get("basis_tasks", [])
+        if basis_tasks:
+            loading_label = tk.Label(
+                self.protocol_preview_basis_table,
+                text="Загрузка строк…",
+                background=PROTOCOL_PREVIEW_BACKGROUND,
+                foreground=PROTOCOL_PREVIEW_FOREGROUND,
+                font=("Times New Roman", 9),
+                anchor="w",
+                padx=4,
+                pady=4,
             )
-            for column, value in enumerate(values):
-                self._add_protocol_preview_table_cell(
-                    index,
-                    column,
-                    value,
-                    justify="fill" if column == 1 else "center",
-                    anchor="w" if column == 1 else "center",
-                    table=self.protocol_preview_basis_table,
-                    label_collection=self.protocol_preview_basis_table_labels,
+            loading_label.grid(
+                row=1,
+                column=0,
+                columnspan=len(PROTOCOL_BASIS_TABLE_HEADERS),
+                sticky="w",
+            )
+
+            def render_basis_row(task_index):
+                task = basis_tasks[task_index]
+                values = (
+                    str(task_index + 1),
+                    task.get("content", ""),
+                    task.get("responsible", ""),
+                    task.get("due_date", ""),
+                    task.get("status", ""),
                 )
+                for column, value in enumerate(values):
+                    self._add_protocol_preview_table_cell(
+                        task_index + 1,
+                        column,
+                        value,
+                        justify="fill" if column == 1 else "center",
+                        anchor="w" if column == 1 else "center",
+                        table=self.protocol_preview_basis_table,
+                        label_collection=self.protocol_preview_basis_table_labels,
+                    )
+
+            self._render_protocol_preview_rows_in_batches(
+                self.protocol_preview_basis_table,
+                basis_tasks,
+                render_basis_row,
+                loading_label,
+            )
 
     def _show_protocol_preview_page(self, is_saved):
         if is_saved:
@@ -7212,6 +7944,10 @@ class FieldNoteApp(tk.Tk):
                 side="right",
                 padx=(8, 0),
             )
+            self.protocol_preview_telegram_button.pack(
+                side="right",
+                padx=(8, 0),
+            )
             self.protocol_preview_confirm_button.pack_forget()
         else:
             self.protocol_preview_back_button.configure(
@@ -7220,6 +7956,7 @@ class FieldNoteApp(tk.Tk):
             )
             self.protocol_page_title.configure(text="Создать протокол")
             self.protocol_preview_analytics_button.pack_forget()
+            self.protocol_preview_telegram_button.pack_forget()
             self.protocol_preview_confirm_button.pack(
                 side="right",
                 padx=(8, 0),
@@ -7917,6 +8654,9 @@ class FieldNoteApp(tk.Tk):
                 "index": index,
                 "organization": str(task.get("organization") or "").strip(),
                 "content": str(task.get("content") or "").strip(),
+                "contract_subject": _telegram_contract_subject(
+                    {"contract": task.get("contract")}
+                ),
                 "responsible": "\n".join(
                     value for value in responsible_details if value
                 ),
@@ -8027,7 +8767,29 @@ class FieldNoteApp(tk.Tk):
                 is_header=True,
             )
 
-        for index, task in enumerate(tasks, start=1):
+        if not tasks:
+            return
+
+        loading_label = tk.Label(
+            self.protocol_preview_table,
+            text="Загрузка строк…",
+            background=PROTOCOL_PREVIEW_BACKGROUND,
+            foreground=PROTOCOL_PREVIEW_FOREGROUND,
+            font=("Times New Roman", 9),
+            anchor="w",
+            padx=4,
+            pady=4,
+        )
+        loading_label.grid(
+            row=1,
+            column=0,
+            columnspan=len(headers),
+            sticky="w",
+        )
+
+        def render_task_row(task_index):
+            task = tasks[task_index]
+            row = task_index + 1
             responsibility_details = [
                 task["organization"],
                 task["responsible_person"],
@@ -8037,19 +8799,19 @@ class FieldNoteApp(tk.Tk):
                 task["contract"],
             ]
             self._add_protocol_preview_table_cell(
-                index,
+                row,
                 0,
-                str(index),
+                str(row),
             )
             self._add_protocol_preview_table_cell(
-                index,
+                row,
                 1,
                 task["content"],
                 justify="fill",
                 anchor="w",
             )
             self._add_protocol_preview_table_cell(
-                index,
+                row,
                 2,
                 "\n".join(
                     detail
@@ -8058,10 +8820,17 @@ class FieldNoteApp(tk.Tk):
                 ),
             )
             self._add_protocol_preview_table_cell(
-                index,
+                row,
                 3,
                 task["due_date"],
             )
+
+        self._render_protocol_preview_rows_in_batches(
+            self.protocol_preview_table,
+            tasks,
+            render_task_row,
+            loading_label,
+        )
 
     def _render_protocol_preview_appendix_table(self, tasks):
         for widget in self.protocol_preview_appendix_table.winfo_children():
@@ -8122,19 +8891,36 @@ class FieldNoteApp(tk.Tk):
                 label_collection=self.protocol_preview_appendix_table_labels,
             )
 
-        for index, (task, organizations) in enumerate(
-            zip(tasks, appendix_organizations),
-            start=1,
-        ):
+        loading_label = tk.Label(
+            self.protocol_preview_appendix_table,
+            text="Загрузка строк…",
+            background=PROTOCOL_PREVIEW_BACKGROUND,
+            foreground=PROTOCOL_PREVIEW_FOREGROUND,
+            font=("Times New Roman", 9),
+            anchor="w",
+            padx=4,
+            pady=4,
+        )
+        loading_label.grid(
+            row=1,
+            column=0,
+            columnspan=len(headers),
+            sticky="w",
+        )
+
+        def render_appendix_row(task_index):
+            task = tasks[task_index]
+            organizations = appendix_organizations[task_index]
+            row = task_index + 1
             self._add_protocol_preview_table_cell(
-                index,
+                row,
                 0,
-                str(index),
+                str(row),
                 table=self.protocol_preview_appendix_table,
                 label_collection=self.protocol_preview_appendix_table_labels,
             )
             self._add_protocol_preview_table_cell(
-                index,
+                row,
                 1,
                 task.get("content", ""),
                 justify="fill",
@@ -8143,20 +8929,59 @@ class FieldNoteApp(tk.Tk):
                 label_collection=self.protocol_preview_appendix_table_labels,
             )
             self._add_protocol_preview_table_cell(
-                index,
+                row,
                 2,
                 organizations,
                 table=self.protocol_preview_appendix_table,
                 label_collection=self.protocol_preview_appendix_table_labels,
             )
             self._add_protocol_preview_table_cell(
-                index,
+                row,
                 3,
                 "Постоянно",
                 table=self.protocol_preview_appendix_table,
                 label_collection=self.protocol_preview_appendix_table_labels,
             )
-        self.after_idle(self._update_protocol_preview_scrollregion)
+
+        self._render_protocol_preview_rows_in_batches(
+            self.protocol_preview_appendix_table,
+            tasks,
+            render_appendix_row,
+            loading_label,
+        )
+
+    def _render_protocol_preview_rows_in_batches(
+        self,
+        table,
+        rows,
+        render_row,
+        loading_label,
+    ):
+        generation = self._protocol_preview_render_generation
+        next_row = 0
+        batch_size = 10
+
+        def render_next_batch():
+            nonlocal next_row
+            if (
+                self._closing
+                or generation != self._protocol_preview_render_generation
+                or not table.winfo_exists()
+            ):
+                return
+
+            end_row = min(next_row + batch_size, len(rows))
+            for row_index in range(next_row, end_row):
+                render_row(row_index)
+            next_row = end_row
+            if next_row < len(rows):
+                self.after(1, render_next_batch)
+                return
+
+            loading_label.destroy()
+            self.after_idle(self._update_protocol_preview_scrollregion)
+
+        self.after(1, render_next_batch)
 
     def _add_protocol_preview_table_cell(
         self,
@@ -8177,17 +9002,6 @@ class FieldNoteApp(tk.Tk):
             if label_collection is None
             else label_collection
         )
-        cell = tk.Frame(
-            table_widget,
-            background=PROTOCOL_PREVIEW_BACKGROUND,
-            highlightbackground=PROTOCOL_PREVIEW_FOREGROUND,
-            highlightthickness=1,
-        )
-        cell.grid(
-            row=row,
-            column=column,
-            sticky="nsew",
-        )
         font = (
             ("Times New Roman", 9, "bold")
             if is_header
@@ -8197,6 +9011,17 @@ class FieldNoteApp(tk.Tk):
             )
         )
         if justify == "fill":
+            cell = tk.Frame(
+                table_widget,
+                background=PROTOCOL_PREVIEW_BACKGROUND,
+                highlightbackground=PROTOCOL_PREVIEW_FOREGROUND,
+                highlightthickness=1,
+            )
+            cell.grid(
+                row=row,
+                column=column,
+                sticky="nsew",
+            )
             label = JustifiedParagraph(
                 cell,
                 font,
@@ -8205,12 +9030,15 @@ class FieldNoteApp(tk.Tk):
                 vertical_padding=2,
             )
             label.set_text(text)
+            label.pack(fill="both", expand=True)
         else:
             label = tk.Label(
-                cell,
+                table_widget,
                 text=text,
                 background=PROTOCOL_PREVIEW_BACKGROUND,
                 foreground=PROTOCOL_PREVIEW_FOREGROUND,
+                highlightbackground=PROTOCOL_PREVIEW_FOREGROUND,
+                highlightthickness=1,
                 font=font,
                 justify=justify,
                 anchor=anchor,
@@ -8218,9 +9046,13 @@ class FieldNoteApp(tk.Tk):
                 padx=3,
                 pady=2 if column == 2 else 4,
             )
+            label.grid(
+                row=row,
+                column=column,
+                sticky="nsew",
+            )
         if not isinstance(label, JustifiedParagraph):
             label._protocol_preview_base_font = font
-        label.pack(fill="both", expand=True)
         labels.append((label, column))
 
     def _resize_protocol_preview_labels(self, event):
@@ -8397,6 +9229,150 @@ class FieldNoteApp(tk.Tk):
             anchor="w",
         )
         self.api_key_status.grid(row=5, column=0, sticky="ew", pady=(12, 0))
+
+        ttk.Separator(form, orient="horizontal").grid(
+            row=6,
+            column=0,
+            sticky="ew",
+            pady=(24, 20),
+        )
+        ttk.Label(
+            form,
+            text="Подключение Telegram-бота",
+            style="Section.TLabel",
+        ).grid(row=7, column=0, sticky="w")
+        tk.Label(
+            form,
+            text="Токен бота",
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).grid(row=8, column=0, sticky="ew", pady=(18, 6))
+        self.telegram_bot_token_entry = ttk.Entry(
+            form,
+            style="Dark.TEntry",
+            show="*",
+        )
+        self.telegram_bot_token_entry.grid(row=9, column=0, sticky="ew")
+        self.telegram_settings_saved = TELEGRAM_SETTINGS_PATH.exists()
+        self.telegram_token_length = 0
+        telegram_settings = {}
+        if self.telegram_settings_saved:
+            try:
+                telegram_settings = self._load_telegram_settings()
+                self.telegram_token_length = len(
+                    telegram_settings["bot_token"]
+                )
+            except (OSError, UnicodeDecodeError, ValueError) as error:
+                self.telegram_settings_saved = False
+                messagebox.showerror(
+                    "Не удалось прочитать настройки Telegram",
+                    str(error),
+                    parent=self,
+                )
+        self.telegram_token_is_masked = self.telegram_settings_saved
+        if self.telegram_token_is_masked:
+            self.telegram_bot_token_entry.insert(
+                0,
+                "*" * self.telegram_token_length,
+            )
+        self.telegram_bot_token_entry.bind(
+            "<FocusIn>",
+            self._edit_telegram_bot_token,
+        )
+        self.telegram_bot_token_entry.bind(
+            "<FocusOut>",
+            self._mask_telegram_bot_token,
+        )
+        self._bind_paste(
+            self.telegram_bot_token_entry,
+            lambda _widget: None,
+        )
+
+        tk.Label(
+            form,
+            text="ID чата",
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).grid(row=10, column=0, sticky="ew", pady=(14, 6))
+        self.telegram_chat_id_entry = ttk.Entry(
+            form,
+            style="Dark.TEntry",
+        )
+        self.telegram_chat_id_entry.grid(row=11, column=0, sticky="ew")
+        if telegram_settings:
+            self.telegram_chat_id_entry.insert(
+                0,
+                telegram_settings["chat_id"],
+            )
+        self._bind_paste(
+            self.telegram_chat_id_entry,
+            lambda _widget: None,
+        )
+
+        tk.Label(
+            form,
+            text=(
+                "Токен и ID чата хранятся локально в зашифрованном виде "
+                "и доступны только вашей учетной записи Windows."
+            ),
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+            wraplength=700,
+            justify="left",
+        ).grid(row=12, column=0, sticky="ew", pady=(8, 18))
+
+        telegram_actions = ttk.Frame(form, style="Surface.TFrame")
+        telegram_actions.grid(row=13, column=0, sticky="ew")
+        tk.Button(
+            telegram_actions,
+            text="Сохранить",
+            command=self._save_telegram_settings,
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=14,
+            pady=8,
+            cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            telegram_actions,
+            text="Удалить настройки",
+            command=self._clear_telegram_settings,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=14,
+            pady=8,
+            cursor="hand2",
+        ).pack(side="left", padx=(10, 0))
+        self.telegram_settings_status = tk.Label(
+            form,
+            text="",
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.telegram_settings_status.grid(
+            row=14,
+            column=0,
+            sticky="ew",
+            pady=(12, 0),
+        )
 
     def _show_dadata_instruction(self):
         dialog = tk.Toplevel(self)
@@ -8633,6 +9609,257 @@ class FieldNoteApp(tk.Tk):
             return ""
         return _unprotect_api_key(encrypted_value).decode("utf-8")
 
+    def _edit_telegram_bot_token(self, _event):
+        if self.telegram_token_is_masked:
+            self.telegram_bot_token_entry.delete(0, tk.END)
+            self.telegram_token_is_masked = False
+
+    def _mask_telegram_bot_token(self, _event):
+        if (
+            self.telegram_settings_saved
+            and not self.telegram_bot_token_entry.get()
+        ):
+            self.telegram_bot_token_entry.insert(
+                0,
+                "*" * self.telegram_token_length,
+            )
+            self.telegram_token_is_masked = True
+
+    def _save_telegram_settings(self):
+        if self.telegram_token_is_masked:
+            try:
+                bot_token = self._load_telegram_settings()["bot_token"]
+            except (OSError, UnicodeDecodeError, ValueError) as error:
+                messagebox.showerror(
+                    "Не удалось прочитать настройки Telegram",
+                    str(error),
+                    parent=self,
+                )
+                return
+        else:
+            bot_token = self.telegram_bot_token_entry.get().strip()
+        chat_id = self.telegram_chat_id_entry.get().strip()
+
+        if not bot_token or not chat_id:
+            messagebox.showwarning(
+                "Настройки Telegram",
+                "Введите токен бота и ID чата.",
+                parent=self,
+            )
+            return
+
+        settings_json = json.dumps(
+            {"bot_token": bot_token, "chat_id": chat_id},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        try:
+            encrypted_value = _protect_local_secret(
+                settings_json,
+                "Sablin's FieldNote Telegram bot settings",
+            )
+            temporary_path = TELEGRAM_SETTINGS_PATH.with_name(
+                TELEGRAM_SETTINGS_PATH.name + ".tmp"
+            )
+            temporary_path.write_bytes(encrypted_value)
+            temporary_path.replace(TELEGRAM_SETTINGS_PATH)
+        except OSError as error:
+            messagebox.showerror(
+                "Не удалось сохранить настройки Telegram",
+                str(error),
+                parent=self,
+            )
+            return
+
+        self.telegram_settings_saved = True
+        self.telegram_token_length = len(bot_token)
+        self.telegram_token_is_masked = True
+        self.telegram_bot_token_entry.delete(0, tk.END)
+        self.telegram_bot_token_entry.insert(
+            0,
+            "*" * self.telegram_token_length,
+        )
+        self.telegram_settings_status.configure(
+            text="Настройки сохранены в зашифрованном виде."
+        )
+
+    def _clear_telegram_settings(self):
+        try:
+            if TELEGRAM_SETTINGS_PATH.exists():
+                TELEGRAM_SETTINGS_PATH.unlink()
+        except OSError as error:
+            messagebox.showerror(
+                "Не удалось удалить настройки Telegram",
+                str(error),
+                parent=self,
+            )
+            return
+
+        self.telegram_settings_saved = False
+        self.telegram_token_length = 0
+        self.telegram_token_is_masked = False
+        self.telegram_bot_token_entry.delete(0, tk.END)
+        self.telegram_chat_id_entry.delete(0, tk.END)
+        self.telegram_settings_status.configure(
+            text="Настройки Telegram удалены."
+        )
+
+    @staticmethod
+    def _load_telegram_settings():
+        try:
+            encrypted_value = TELEGRAM_SETTINGS_PATH.read_bytes()
+        except FileNotFoundError:
+            return {"bot_token": "", "chat_id": ""}
+        settings = json.loads(
+            _unprotect_local_secret(encrypted_value).decode("utf-8")
+        )
+        if (
+            not isinstance(settings, dict)
+            or not isinstance(settings.get("bot_token"), str)
+            or not isinstance(settings.get("chat_id"), str)
+        ):
+            raise ValueError("Настройки Telegram имеют неверный формат.")
+        return settings
+
+    def _send_protocol_analytics_to_telegram(self):
+        snapshot = self.protocol_current_snapshot
+        if snapshot is None or self.protocol_current_id is None:
+            messagebox.showerror(
+                "Не удалось отправить аналитику",
+                "Сначала откройте сохранённый протокол из базы.",
+                parent=self,
+            )
+            return
+
+        try:
+            telegram_settings = self._load_telegram_settings()
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            messagebox.showerror(
+                "Не удалось прочитать настройки Telegram",
+                str(error),
+                parent=self,
+            )
+            return
+        bot_token = telegram_settings["bot_token"].strip()
+        chat_id = telegram_settings["chat_id"].strip()
+        if not bot_token or not chat_id:
+            messagebox.showwarning(
+                "Telegram не настроен",
+                "Укажите токен бота и ID чата в разделе «Настройки».",
+                parent=self,
+            )
+            return
+
+        try:
+            analytics = _load_protocol_analytics_data(snapshot)
+        except sqlite3.Error as error:
+            messagebox.showerror(
+                "Не удалось загрузить аналитику",
+                str(error),
+                parent=self,
+            )
+            return
+        except (TypeError, ValueError) as error:
+            messagebox.showerror(
+                "Не удалось построить аналитику",
+                str(error),
+                parent=self,
+            )
+            return
+
+        number = str(snapshot.get("protocol_number") or "—").strip() or "—"
+        date = str(snapshot.get("protocol_date") or "—").strip() or "—"
+        message = (
+            f"АНАЛИТИКА ПРОТОКОЛА СОВЕЩАНИЯ №{number} от {date}г.\n\n"
+            "Сводные данные по исполнительской дисциплине и срывам "
+            "дедлайнов."
+        )
+        work_type_counts = _telegram_work_type_counts(snapshot)
+        if work_type_counts:
+            message += "\n\n" + "\n".join(
+                f"{work_type}: {count} шт."
+                for work_type, count in work_type_counts
+            )
+        confirmed = messagebox.askyesno(
+            "Подтверждение отправки в Telegram",
+            (
+                f"Отправить аналитику протокола №{number} от {date}г. "
+                f"в Telegram-чат {chat_id}?\n\n"
+                "Будут отправлены текст с количеством задач по видам "
+                "работ и изображение со сводными показателями и "
+                "топ-10 антирейтинга."
+            ),
+            parent=self,
+        )
+        if not confirmed:
+            return
+
+        self.protocol_preview_telegram_button.configure(
+            state="disabled",
+            text="Отправка…",
+        )
+        self._run_in_background(
+            lambda: self._send_telegram_analytics_background(
+                bot_token,
+                chat_id,
+                message,
+                analytics,
+            ),
+            self._on_telegram_analytics_sent,
+        )
+
+    @staticmethod
+    def _send_telegram_analytics_background(
+        bot_token,
+        chat_id,
+        message,
+        analytics,
+    ):
+        try:
+            return _send_telegram_analytics(
+                bot_token,
+                chat_id,
+                message,
+                analytics,
+            )
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            UnicodeError,
+            HTTPException,
+        ) as error:
+            error_message = str(error).replace(bot_token, "[скрыт]")
+            return (
+                "error",
+                f"Не удалось отправить аналитику в Telegram: {error_message}",
+            )
+
+    def _on_telegram_analytics_sent(self, result):
+        self.protocol_preview_telegram_button.configure(
+            state="normal",
+            text="Отправить в Telegram",
+        )
+        status, message = result
+        if status == "success":
+            messagebox.showinfo(
+                "Telegram",
+                message,
+                parent=self,
+            )
+        elif status == "partial":
+            messagebox.showwarning(
+                "Telegram",
+                message,
+                parent=self,
+            )
+        else:
+            messagebox.showerror(
+                "Не удалось отправить аналитику",
+                message,
+                parent=self,
+            )
+
     def _refresh_protocol_database(self):
         for widget in self.protocol_database_rows.winfo_children():
             widget.destroy()
@@ -8799,7 +10026,9 @@ class FieldNoteApp(tk.Tk):
 
         combined_snapshot = {
             "basis_tasks": [],
+            "analytics_basis_tasks": [],
             "absent_organizations": [],
+            "show_task_table": period == "По последнему протоколу",
         }
         for protocol in selected_protocols:
             snapshot = protocol["snapshot"]
@@ -8824,9 +10053,20 @@ class FieldNoteApp(tk.Tk):
                     parent=self,
                 )
                 return False
-            combined_snapshot["basis_tasks"].extend(basis_tasks)
+            if period == "По последнему протоколу":
+                combined_snapshot["basis_tasks"].extend(basis_tasks)
+            else:
+                combined_snapshot["basis_tasks"].extend(basis_tasks)
             combined_snapshot["absent_organizations"].extend(
                 absent_organizations
+            )
+        if period != "По последнему протоколу":
+            combined_snapshot["analytics_basis_tasks"] = (
+                _deduplicate_analytics_basis_tasks(selected_protocols)
+            )
+        else:
+            combined_snapshot["analytics_basis_tasks"] = (
+                combined_snapshot["basis_tasks"]
             )
 
         subtitle = period_description
@@ -8858,6 +10098,7 @@ class FieldNoteApp(tk.Tk):
         title_override=None,
         subtitle_override=None,
     ):
+        self._protocol_analytics_render_generation += 1
         is_general_analytics = snapshot_override is not None
         if is_general_analytics:
             self.analytics_period_filter.grid()
@@ -8889,60 +10130,7 @@ class FieldNoteApp(tk.Tk):
             return False
 
         try:
-            with sqlite3.connect(DB_PATH) as connection:
-                settings = dict(
-                    connection.execute(
-                        "SELECT key, value FROM object_settings"
-                    ).fetchall()
-                )
-                contractor_records = connection.execute(
-                    """
-                    SELECT id, organization_name, contract_number,
-                           contract_date, is_our_organization
-                    FROM contractors
-                    """
-                ).fetchall()
-                additional_contracts = connection.execute(
-                    """
-                    SELECT contractor_id, contract_number, contract_date
-                    FROM contractor_contracts
-                    """
-                ).fetchall()
-            contractors = {}
-            contractors_by_id = {}
-            for (
-                contractor_id,
-                organization,
-                contract_number,
-                contract_date,
-                is_our_organization,
-            ) in contractor_records:
-                profile = {
-                    "id": contractor_id,
-                    "contract_date": contract_date,
-                    "is_our_organization": bool(is_our_organization),
-                    "contracts": (
-                        [{"number": contract_number, "date": contract_date}]
-                        if contract_number or contract_date
-                        else []
-                    ),
-                }
-                contractors[organization] = profile
-                contractors_by_id[contractor_id] = profile
-            for contractor_id, contract_number, contract_date in additional_contracts:
-                profile = contractors_by_id.get(contractor_id)
-                if profile is not None:
-                    profile["contracts"].append(
-                        {
-                            "number": contract_number,
-                            "date": contract_date,
-                        }
-                    )
-            analytics = _protocol_analytics_data(
-                snapshot,
-                settings=settings,
-                contractors=contractors,
-            )
+            analytics = _load_protocol_analytics_data(snapshot)
         except sqlite3.Error as error:
             messagebox.showerror(
                 "Не удалось загрузить справочники аналитики",
@@ -9003,10 +10191,18 @@ class FieldNoteApp(tk.Tk):
         if not analytics["fines_complete"]:
             total_fines_text += "*"
         average_shift = analytics["average_shift_days"]
+        completion_percentage = (
+            f'{analytics["completion_percentage"]:.1f}%'
+            .replace(".0%", "%")
+        )
         summary_values = (
             (
                 "Всего задач",
                 analytics["task_count"],
+            ),
+            (
+                "Процент выполнения",
+                completion_percentage,
             ),
             (
                 "Актуальные задачи",
@@ -9243,21 +10439,22 @@ class FieldNoteApp(tk.Tk):
                 style="EmptyText.TLabel",
                 wraplength=900,
             ).pack(anchor="w", pady=(0, 12))
-        self._add_protocol_analytics_table(
-            "Задачи",
-            (
-                ("№ п/п", 55),
-                ("Содержание поручения", 300),
-                ("Подрядчик", 190),
-                ("Первоначальный срок", 125),
-                ("Статус", 125),
-                ("Новый срок", 125),
-                ("Сдвиг срока", 100),
-                ("Категория", 210),
-                ("Штраф за невыполнение", 150),
-            ),
-            analytics["task_rows"],
-        )
+        if snapshot.get("show_task_table", True):
+            self._add_protocol_analytics_table(
+                "Задачи",
+                (
+                    ("№ п/п", 55),
+                    ("Содержание поручения", 300),
+                    ("Подрядчик", 190),
+                    ("Первоначальный срок", 125),
+                    ("Статус", 125),
+                    ("Новый срок", 125),
+                    ("Сдвиг срока", 100),
+                    ("Категория", 210),
+                    ("Штраф за невыполнение", 150),
+                ),
+                analytics["task_rows"],
+            )
         self.protocol_analytics_canvas.configure(
             scrollregion=self.protocol_analytics_canvas.bbox("all")
         )
@@ -9526,18 +10723,13 @@ class FieldNoteApp(tk.Tk):
                 weight=0,
                 minsize=1,
             )
-            cell = tk.Frame(
-                table_frame,
-                background=COLORS["surface_alt"],
-                highlightbackground=COLORS["border"],
-                highlightthickness=1,
-            )
-            cell.grid(row=0, column=column, sticky="nsew")
             label = tk.Label(
-                cell,
+                table_frame,
                 text=heading,
                 background=COLORS["surface_alt"],
                 foreground=COLORS["text"],
+                highlightbackground=COLORS["border"],
+                highlightthickness=1,
                 font=("Segoe UI", 9, "bold"),
                 justify="left",
                 anchor="w",
@@ -9546,23 +10738,8 @@ class FieldNoteApp(tk.Tk):
                 padx=10,
                 pady=12,
             )
-            label.pack(fill="both", expand=True)
+            label.grid(row=0, column=column, sticky="nsew")
             labels_to_resize.append((label, weight))
-
-        for row_index, row in enumerate(rows):
-            labels_to_resize.extend(
-                self._create_protocol_analytics_row(
-                    table_frame,
-                    row_index + 1,
-                    row,
-                    column_weights,
-                    (
-                        cell_styles[row_index]
-                        if cell_styles is not None
-                        else None
-                    ),
-                )
-            )
 
         def resize_table(event):
             column_widths = [
@@ -9585,6 +10762,47 @@ class FieldNoteApp(tk.Tk):
                 )
 
         table_frame.bind("<Configure>", resize_table)
+        loading_label = ttk.Label(
+            section,
+            text="Загрузка строк…",
+            style="EmptyText.TLabel",
+        )
+        loading_label.pack(anchor="w", pady=(8, 0))
+        next_row = 0
+        batch_size = 10
+        generation = self._protocol_analytics_render_generation
+
+        def render_next_batch():
+            nonlocal next_row
+            if (
+                self._closing
+                or generation != self._protocol_analytics_render_generation
+                or not table_frame.winfo_exists()
+            ):
+                return
+
+            end_row = min(next_row + batch_size, len(rows))
+            for row_index in range(next_row, end_row):
+                labels_to_resize.extend(
+                    self._create_protocol_analytics_row(
+                        table_frame,
+                        row_index + 1,
+                        rows[row_index],
+                        column_weights,
+                        (
+                            cell_styles[row_index]
+                            if cell_styles is not None
+                            else None
+                        ),
+                    )
+                )
+            next_row = end_row
+            if next_row < len(rows):
+                self.after(1, render_next_batch)
+            else:
+                loading_label.destroy()
+
+        self.after(1, render_next_batch)
 
     @staticmethod
     def _create_protocol_analytics_row(
@@ -9601,23 +10819,13 @@ class FieldNoteApp(tk.Tk):
                 if cell_styles is not None
                 else (COLORS["surface"], COLORS["text"])
             )
-            cell = tk.Frame(
-                table_frame,
-                background=background,
-                highlightbackground=COLORS["border"],
-                highlightthickness=1,
-            )
-            cell.grid(
-                row=row_index,
-                column=column,
-                sticky="nsew",
-                pady=(0, 4),
-            )
             label = tk.Label(
-                cell,
+                table_frame,
                 text=str(value),
                 background=background,
                 foreground=foreground,
+                highlightbackground=COLORS["border"],
+                highlightthickness=1,
                 font=("Segoe UI", 9),
                 justify="left",
                 anchor="w",
@@ -9625,7 +10833,12 @@ class FieldNoteApp(tk.Tk):
                 padx=8,
                 pady=8,
             )
-            label.pack(fill="both", expand=True)
+            label.grid(
+                row=row_index,
+                column=column,
+                sticky="nsew",
+                pady=(0, 4),
+            )
             labels.append((label, column_weights[column]))
         return labels
 
@@ -10026,6 +11239,10 @@ class FieldNoteApp(tk.Tk):
             and page_name not in internal_pages
         ):
             raise ValueError(f"Неизвестная страница: {page_name}")
+        if page_name != "saved_protocol":
+            self._protocol_preview_render_generation += 1
+        if page_name not in ("analytics", "protocol_analytics"):
+            self._protocol_analytics_render_generation += 1
 
         self.settings_view.grid_remove()
         for page in self.empty_pages.values():
@@ -13494,8 +14711,13 @@ class FieldNoteApp(tk.Tk):
         total_fines = f'{analytics["total_fines"]:,.2f} ₽'.replace(",", " ")
         if not analytics["fines_complete"]:
             total_fines += " (неполный расчёт)"
+        completion_percentage = (
+            f'{analytics["completion_percentage"]:.1f}%'
+            .replace(".0%", "%")
+        )
         metrics = (
             ("Всего задач", str(analytics["task_count"])),
+            ("Процент выполнения", completion_percentage),
             ("Актуальные задачи", str(analytics["active_task_count"])),
             (
                 "Средний сдвиг срока",
@@ -13917,22 +15139,23 @@ class FieldNoteApp(tk.Tk):
                     cell_style,
                 )
             )
-        append_table(
-            "Задачи",
-            (
-                "№ п/п",
-                "Содержание поручения",
-                "Подрядчик",
-                "Первоначальный срок",
-                "Статус",
-                "Новый срок",
-                "Сдвиг срока",
-                "Категория",
-                "Штраф за невыполнение",
-            ),
-            analytics["task_rows"],
-            (35, 270, 135, 95, 105, 95, 75, 180, 125),
-        )
+        if snapshot.get("show_task_table", True):
+            append_table(
+                "Задачи",
+                (
+                    "№ п/п",
+                    "Содержание поручения",
+                    "Подрядчик",
+                    "Первоначальный срок",
+                    "Статус",
+                    "Новый срок",
+                    "Сдвиг срока",
+                    "Категория",
+                    "Штраф за невыполнение",
+                ),
+                analytics["task_rows"],
+                (35, 270, 135, 95, 105, 95, 75, 180, 125),
+            )
 
         def draw_page_number(canvas, _document):
             canvas.saveState()
