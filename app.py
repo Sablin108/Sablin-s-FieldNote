@@ -16,11 +16,16 @@ import math
 import re
 import queue
 import uuid
+import os
+import zipfile
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 
 from PIL import Image, ImageDraw, ImageFont
+from docx import Document
+from docx.opc.exceptions import PackageNotFoundError
+from lxml.etree import XMLSyntaxError
 from openpyxl import Workbook
 from openpyxl.cell.cell import MergedCell
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -235,10 +240,171 @@ COLORS = {
     "accent": "#7C9CF5",
     "accent_hover": "#94ACF7",
 }
+ANALYTICS_STATUS_PALETTE_INDEX = {
+    "Выполнено": 3,
+    "Не выполнено": 2,
+    "В работе": 1,
+    "На проверке": 0,
+}
 
 DB_PATH = Path(__file__).resolve().parent / "fieldnote.db"
 API_KEY_PATH = Path(__file__).resolve().parent / ".dadata_api_key"
 TELEGRAM_SETTINGS_PATH = Path(__file__).resolve().parent / ".telegram_settings"
+FEEDBACK_EMAIL = "sablin.artem@mail.ru"
+CLAIM_TEMPLATE_FIELDS = {
+    "claim_date": "Дата формирования претензии",
+    "organization_name": "Полное наименование нашей организации",
+    "organization_short_name": "Краткое наименование нашей организации",
+    "organization_inn": "ИНН нашей организации",
+    "organization_address": "Юридический адрес нашей организации",
+    "contractor_name": "Наименование подрядчика",
+    "contractor_inn": "ИНН подрядчика",
+    "contractor_address": "Юридический адрес подрядчика",
+    "contractor_email": "Email подрядчика",
+    "protocol_numbers": "Номера выбранных протоколов",
+    "protocol_dates": "Даты выбранных протоколов",
+    "meeting_dates": "Даты совещаний",
+    "absence_details": "Протоколы, на которых подрядчик отсутствовал",
+    "absence_protocols": "Номера протоколов с отсутствием подрядчика",
+    "unfulfilled_items": "Невыполненные пункты протоколов",
+    "unfulfilled_count": "Количество невыполненных пунктов",
+}
+
+
+def _iter_docx_paragraphs(document):
+    def paragraphs_in_table(table):
+        for row in table.rows:
+            for cell in row.cells:
+                yield from cell.paragraphs
+                for nested_table in cell.tables:
+                    yield from paragraphs_in_table(nested_table)
+
+    yield from document.paragraphs
+    for table in document.tables:
+        yield from paragraphs_in_table(table)
+    for section in document.sections:
+        for part in (
+            section.header,
+            section.footer,
+            section.first_page_header,
+            section.first_page_footer,
+            section.even_page_header,
+            section.even_page_footer,
+        ):
+            yield from part.paragraphs
+            for table in part.tables:
+                yield from paragraphs_in_table(table)
+
+
+def _docx_template_fields(document):
+    fields = set()
+    for paragraph in _iter_docx_paragraphs(document):
+        fields.update(
+            match.group(1).strip()
+            for match in re.finditer(r"\{\{([^{}]+)\}\}", paragraph.text)
+        )
+    return fields
+
+
+def _replace_docx_paragraph_fields(paragraph, values):
+    runs = paragraph.runs
+    run_ranges = []
+    offset = 0
+    for run in runs:
+        run_ranges.append((offset, offset + len(run.text)))
+        offset += len(run.text)
+
+    matches = [
+        match
+        for match in re.finditer(r"\{\{([^{}]+)\}\}", paragraph.text)
+        if match.group(1).strip() in values
+    ]
+    for match in reversed(matches):
+        start = match.start()
+        end = match.end()
+
+        def locate(character_offset):
+            for index, (run_start, run_end) in enumerate(run_ranges):
+                if run_start <= character_offset < run_end:
+                    return index, character_offset - run_start
+            raise ValueError("Не удалось сопоставить поле шаблона с текстом Word.")
+
+        first_index, first_offset = locate(start)
+        last_index, last_offset = locate(end - 1)
+        replacement = str(values[match.group(1).strip()] or "")
+        if first_index == last_index:
+            run = runs[first_index]
+            local_end = last_offset + 1
+            run.text = (
+                run.text[:first_offset]
+                + replacement
+                + run.text[local_end:]
+            )
+        else:
+            runs[first_index].text = (
+                runs[first_index].text[:first_offset] + replacement
+            )
+            for index in range(first_index + 1, last_index):
+                runs[index].text = ""
+            runs[last_index].text = runs[last_index].text[last_offset + 1:]
+
+
+def _claim_protocol_incidents(
+    protocols,
+    contractor_name,
+    include_absence,
+    include_nonperformance,
+):
+    contractor_key = contractor_name.strip().casefold()
+    absences = []
+    unfulfilled_items = []
+    for protocol in protocols:
+        snapshot = protocol["snapshot"]
+        protocol_label = (
+            f'Протокол №{protocol["number"]} от {protocol["date"]}'
+        )
+        if include_absence:
+            absent_organizations = snapshot.get("absent_organizations", [])
+            if not isinstance(absent_organizations, list) or any(
+                not isinstance(name, str) for name in absent_organizations
+            ):
+                raise ValueError(
+                    f"{protocol_label}: список отсутствовавших организаций "
+                    "имеет неверный формат."
+                )
+            if any(
+                name.strip().casefold() == contractor_key
+                for name in absent_organizations
+            ):
+                absences.append(protocol_label)
+
+        if include_nonperformance:
+            tasks = snapshot.get("basis_tasks", [])
+            if not isinstance(tasks, list) or any(
+                not isinstance(task, dict) for task in tasks
+            ):
+                raise ValueError(
+                    f"{protocol_label}: таблица невыполненных задач "
+                    "имеет неверный формат."
+                )
+            for task in tasks:
+                status = str(task.get("status") or "").splitlines()
+                if (
+                    str(task.get("organization") or "").strip().casefold()
+                    == contractor_key
+                    and status
+                    and status[0].strip() == "Не выполнено"
+                ):
+                    content = str(task.get("content") or "").strip()
+                    due_date = str(task.get("due_date") or "").strip()
+                    task_index = str(task.get("index") or "").strip()
+                    details = [f"{protocol_label}, пункт {task_index or '—'}"]
+                    if content:
+                        details.append(content)
+                    if due_date:
+                        details.append(f"Срок: {due_date}")
+                    unfulfilled_items.append(" — ".join(details))
+    return absences, unfulfilled_items
 
 
 def _protocol_analytics_data(snapshot, settings=None, contractors=None):
@@ -364,11 +530,9 @@ def _protocol_analytics_data(snapshot, settings=None, contractors=None):
         status_counts[status] = status_counts.get(status, 0) + 1
         category = (
             "Исполнительная документация"
-            if re.search(
-                r"\bИД\b|\bисполнительн\w*\s+документац\w*",
-                content,
-                flags=re.IGNORECASE,
-            )
+            if _classify_telegram_work_type(
+                _telegram_contract_subject(task)
+            ) == TELEGRAM_WORK_TYPE_NAMES[0]
             else "Строительно-монтажные работы"
         )
         category_counts[category] += 1
@@ -975,10 +1139,14 @@ TELEGRAM_WORK_TYPE_NAMES = (
     "Общестроительные работы (нулевой цикл, монолит, кладка, МК)",
     "Благоустройство территории и дорожные работы",
     "Вспомогательные, подготовительные работы и аренда спецтехники",
+    "Навигация и мебель",
 )
 
 
 def _telegram_contract_subject(task):
+    if "contract_subject" in task:
+        return str(task.get("contract_subject") or "").strip()
+
     def subject_from_contract_text(value):
         for line in str(value or "").splitlines():
             line = line.strip()
@@ -1025,8 +1193,7 @@ def _classify_telegram_work_type(subject):
     if has(
         r"проектир|проектн|изыскан|геодез|геолог|экспертиз|смет|"
         r"обследован|авторск|надзор|исполнительн|документац|паспортизац|"
-        r"\b(?:пир|ид)\b|"
-        r"исполнительн(?:ая|ую|ой)\s+документац(?:ия|ию|ии)"
+        r"\bпир\b"
     ) or (
         has(r"рабоч")
         and has(r"документ|чертеж")
@@ -1041,7 +1208,10 @@ def _classify_telegram_work_type(subject):
     outer_networks = has(
         r"наружн|внеплощадочн|внутриплощадочн|теплотрасс|теплосет|"
         r"ливнев|дренаж|колодц|коллектор|врезк|транше"
-    ) or has(r"\b(?:гнб|нвк|тс|нэс)\b|\b(?:ктп|ртп|тп)\b|\bлос\b")
+    ) or has(r"\b(?:гнб|нвк|тс|нэс)\b|\bлос\b") or (
+        has(r"\b(?:ктп|ртп|тп)\b")
+        and not has(r"металлоконструкц")
+    )
     if (
         outer_networks
         or nearby(r"канализац", r"наружн|бытов")
@@ -1162,6 +1332,8 @@ def _classify_telegram_work_type(subject):
     )
     if auxiliary_work or rental_or_temporary_work:
         return TELEGRAM_WORK_TYPE_NAMES[8]
+    if has(r"навигац|мебел"):
+        return TELEGRAM_WORK_TYPE_NAMES[9]
     return None
 
 
@@ -1953,6 +2125,9 @@ class FieldNoteApp(tk.Tk):
             if widget is getattr(self, "protocol_analytics_canvas", None):
                 scroll_canvas = self.protocol_analytics_canvas
                 break
+            if widget is getattr(self, "settings_canvas", None):
+                scroll_canvas = self.settings_canvas
+                break
             if widget in getattr(self, "protocol_attendance_canvases", ()):
                 scroll_canvas = widget
                 break
@@ -2452,6 +2627,7 @@ class FieldNoteApp(tk.Tk):
             ("create_protocol", "Создать протокол"),
             ("protocol_database", "База протоколов"),
             ("analytics", "Аналитика"),
+            ("claims", "Претензии"),
         ):
             button = tk.Button(
                 nav,
@@ -2511,6 +2687,14 @@ class FieldNoteApp(tk.Tk):
             "reference": self.reference_nav_button,
             "settings": self.settings_nav_button,
         }
+        tk.Label(
+            sidebar,
+            text="Версия 1.0.0",
+            background=COLORS["sidebar"],
+            foreground=COLORS["sidebar_muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).pack(side="bottom", fill="x", padx=24, pady=(0, 20))
 
         main = ttk.Frame(self, style="App.TFrame")
         main.grid(row=0, column=1, sticky="nsew")
@@ -2600,6 +2784,7 @@ class FieldNoteApp(tk.Tk):
             "protocol_database": self._build_protocol_database_page(main),
             "protocol_analytics": protocol_analytics_page,
             "analytics": protocol_analytics_page,
+            "claims": self._build_claims_page(main),
         }
 
         self.object_tab_label.bind("<Button-1>", lambda _event: self._show_tab("object"))
@@ -2801,6 +2986,668 @@ class FieldNoteApp(tk.Tk):
         )
         page.grid_remove()
         return page
+
+    def _build_claims_page(self, parent):
+        page = ttk.Frame(parent, style="App.TFrame")
+        page.grid(
+            row=0,
+            column=0,
+            rowspan=3,
+            sticky="nsew",
+        )
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(1, weight=1)
+
+        header = ttk.Frame(page, style="App.TFrame")
+        header.grid(row=0, column=0, sticky="ew", padx=32, pady=(26, 18))
+        ttk.Label(
+            header,
+            text="Претензии",
+            style="PageTitle.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            header,
+            text=(
+                "Подготовьте претензию подрядчику по одному или нескольким "
+                "сохранённым протоколам."
+            ),
+            style="PageSubtitle.TLabel",
+        ).pack(anchor="w", pady=(4, 0))
+
+        content = tk.Frame(
+            page,
+            background=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        content.grid(
+            row=1,
+            column=0,
+            sticky="nsew",
+            padx=32,
+            pady=(14, 32),
+        )
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(0, weight=1)
+
+        form = ttk.Frame(content, style="Surface.TFrame", padding=20)
+        form.grid(row=0, column=0, sticky="nsew")
+        form.columnconfigure(1, weight=1)
+        ttk.Label(
+            form,
+            text="Подрядчик",
+            style="Section.TLabel",
+        ).grid(row=0, column=0, sticky="w", padx=(0, 12), pady=(0, 8))
+        self.claim_contractor_combo = ttk.Combobox(
+            form,
+            state="readonly",
+            style="Dark.TCombobox",
+        )
+        self.claim_contractor_combo.grid(
+            row=0,
+            column=1,
+            sticky="ew",
+            pady=(0, 8),
+        )
+
+        ttk.Label(
+            form,
+            text="Протоколы (Ctrl/Shift — несколько)",
+            style="Section.TLabel",
+        ).grid(row=1, column=0, sticky="nw", padx=(0, 12), pady=(8, 8))
+        protocol_list_frame = ttk.Frame(form, style="Surface.TFrame")
+        protocol_list_frame.grid(
+            row=1,
+            column=1,
+            sticky="nsew",
+            pady=(8, 8),
+        )
+        form.rowconfigure(1, weight=1)
+        self.claim_protocol_list = tk.Listbox(
+            protocol_list_frame,
+            selectmode=tk.EXTENDED,
+            exportselection=False,
+            height=8,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            selectbackground=COLORS["accent"],
+            selectforeground="#0B1220",
+            relief="flat",
+            borderwidth=0,
+            font=("Segoe UI", 9),
+        )
+        self.claim_protocol_list.pack(side="left", fill="both", expand=True)
+        protocol_scrollbar = ttk.Scrollbar(
+            protocol_list_frame,
+            orient="vertical",
+            command=self.claim_protocol_list.yview,
+            style="FieldNote.Vertical.TScrollbar",
+        )
+        protocol_scrollbar.pack(side="right", fill="y")
+        self.claim_protocol_list.configure(
+            yscrollcommand=protocol_scrollbar.set,
+        )
+
+        reason_frame = ttk.Frame(form, style="Surface.TFrame")
+        reason_frame.grid(row=2, column=1, sticky="w", pady=(8, 4))
+        ttk.Label(
+            form,
+            text="Основание",
+            style="Section.TLabel",
+        ).grid(row=2, column=0, sticky="nw", padx=(0, 12), pady=(8, 4))
+        self.claim_include_absence_var = tk.BooleanVar(value=False)
+        self.claim_include_nonperformance_var = tk.BooleanVar(value=False)
+        for column, (text, variable) in enumerate(
+            (
+                ("Непосещение совещания", self.claim_include_absence_var),
+                (
+                    "Невыполнение пунктов протокола",
+                    self.claim_include_nonperformance_var,
+                ),
+            )
+        ):
+            tk.Checkbutton(
+                reason_frame,
+                text=text,
+                variable=variable,
+                background=COLORS["surface"],
+                foreground=COLORS["text"],
+                activebackground=COLORS["surface"],
+                activeforeground=COLORS["text"],
+                selectcolor=COLORS["surface_alt"],
+                font=("Segoe UI", 9),
+                anchor="w",
+            ).grid(row=0, column=column, sticky="w", padx=(0, 18))
+
+        ttk.Label(
+            form,
+            text="Шаблон Word",
+            style="Section.TLabel",
+        ).grid(row=3, column=0, sticky="w", padx=(0, 12), pady=(12, 4))
+        self.claim_template_path_var = tk.StringVar()
+        template_controls = ttk.Frame(form, style="Surface.TFrame")
+        template_controls.grid(row=3, column=1, sticky="ew", pady=(12, 4))
+        template_controls.columnconfigure(0, weight=1)
+        self.claim_template_entry = ttk.Entry(
+            template_controls,
+            textvariable=self.claim_template_path_var,
+            state="readonly",
+            style="Dark.TEntry",
+        )
+        self.claim_template_entry.grid(row=0, column=0, sticky="ew")
+        tk.Button(
+            template_controls,
+            text="Выбрать файл…",
+            command=self._select_claim_template,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        ).grid(row=0, column=1, padx=(8, 0))
+
+        template_help = ttk.Frame(form, style="Surface.TFrame")
+        template_help.grid(row=4, column=1, sticky="ew", pady=(4, 8))
+        ttk.Label(
+            template_help,
+            text=(
+                "Вставляйте поля вида {{contractor_name}} в текст, таблицы, "
+                "колонтитулы или шапку документа."
+            ),
+            style="PageSubtitle.TLabel",
+        ).pack(side="left")
+        tk.Button(
+            template_help,
+            text="Список полей",
+            command=self._show_claim_template_fields,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=10,
+            pady=5,
+            cursor="hand2",
+        ).pack(side="right")
+
+        actions = ttk.Frame(form, style="Surface.TFrame")
+        actions.grid(row=5, column=1, sticky="w", pady=(12, 0))
+        tk.Button(
+            actions,
+            text="Сформировать претензию",
+            command=self._generate_contractor_claim,
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=16,
+            pady=8,
+            cursor="hand2",
+        ).pack(side="left")
+        self.claim_status_label = tk.Label(
+            actions,
+            text="",
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.claim_status_label.pack(side="left", padx=(12, 0))
+        page.grid_remove()
+        return page
+
+    def _copy_feedback_email(self):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(FEEDBACK_EMAIL)
+        except tk.TclError as error:
+            messagebox.showerror(
+                "Не удалось скопировать почту",
+                str(error),
+                parent=self,
+            )
+            return
+        self.feedback_copy_status.configure(text="Адрес скопирован.")
+
+    def _refresh_claim_options(self):
+        try:
+            with sqlite3.connect(DB_PATH) as connection:
+                protocol_rows = connection.execute(
+                    """
+                    SELECT id, protocol_number, protocol_date, snapshot_json
+                    FROM protocols
+                    ORDER BY id DESC
+                    """
+                ).fetchall()
+                contractor_rows = connection.execute(
+                    """
+                    SELECT organization_name
+                    FROM contractors
+                    WHERE is_our_organization = 0
+                    ORDER BY organization_name COLLATE NOCASE
+                    """
+                ).fetchall()
+        except sqlite3.Error as error:
+            messagebox.showerror(
+                "Не удалось загрузить данные для претензий",
+                str(error),
+                parent=self,
+            )
+            return False
+
+        protocols = []
+        historical_contractors = set()
+        try:
+            for protocol_id, number, date, snapshot_json in protocol_rows:
+                snapshot = json.loads(snapshot_json)
+                if not isinstance(snapshot, dict):
+                    raise ValueError(
+                        f"Данные протокола №{number} имеют неверный формат."
+                    )
+                protocols.append(
+                    {
+                        "id": protocol_id,
+                        "number": str(number or "").strip(),
+                        "date": str(date or "").strip(),
+                        "snapshot": snapshot,
+                    }
+                )
+                for key in ("tasks", "basis_tasks"):
+                    tasks = snapshot.get(key, [])
+                    if isinstance(tasks, list):
+                        historical_contractors.update(
+                            str(task.get("organization") or "").strip()
+                            for task in tasks
+                            if isinstance(task, dict)
+                            and str(task.get("organization") or "").strip()
+                        )
+                absent = snapshot.get("absent_organizations", [])
+                if isinstance(absent, list):
+                    historical_contractors.update(
+                        name.strip()
+                        for name in absent
+                        if isinstance(name, str) and name.strip()
+                    )
+        except (TypeError, ValueError) as error:
+            messagebox.showerror(
+                "Не удалось загрузить данные для претензий",
+                str(error),
+                parent=self,
+            )
+            return False
+
+        self.claim_protocol_rows = protocols
+        self.claim_protocol_list.delete(0, tk.END)
+        for protocol in protocols:
+            self.claim_protocol_list.insert(
+                tk.END,
+                self._protocol_display_name(
+                    protocol["number"] or "—",
+                    protocol["date"] or "—",
+                ),
+            )
+        self.claim_status_label.configure(
+            text=(
+                "Сохранённых протоколов пока нет."
+                if not protocols
+                else ""
+            ),
+            foreground=COLORS["muted"],
+        )
+
+        contractor_names = {
+            str(name or "").strip()
+            for (name,) in contractor_rows
+            if str(name or "").strip()
+        }
+        contractor_names.update(historical_contractors)
+        contractor_values = sorted(
+            contractor_names,
+            key=lambda name: (name.casefold(), name),
+        )
+        self.claim_contractor_combo.configure(values=contractor_values)
+        if self.claim_contractor_combo.get() not in contractor_values:
+            self.claim_contractor_combo.set("")
+        return True
+
+    def _select_claim_template(self):
+        selected_path = filedialog.askopenfilename(
+            parent=self,
+            title="Выберите шаблон претензии",
+            filetypes=(("Документы Word", "*.docx"),),
+        )
+        if selected_path:
+            self.claim_template_path_var.set(selected_path)
+            self.claim_status_label.configure(text="")
+
+    def _show_claim_template_fields(self):
+        fields = "\n".join(
+            f"{{{{{name}}}}} — {description}"
+            for name, description in CLAIM_TEMPLATE_FIELDS.items()
+        )
+        dialog = tk.Toplevel(self)
+        dialog.title("Поля шаблона претензии")
+        dialog.configure(background=COLORS["window"])
+        dialog.transient(self)
+        dialog.resizable(True, True)
+        dialog.minsize(580, 420)
+        dialog.geometry("700x560")
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(0, weight=1)
+
+        content = tk.Frame(
+            dialog,
+            background=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+            padx=22,
+            pady=20,
+        )
+        content.grid(row=0, column=0, sticky="nsew", padx=1, pady=1)
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(1, weight=1)
+        tk.Label(
+            content,
+            text=(
+                "Выделите нужные поля мышью и нажмите Ctrl+C. "
+                "Кнопка «Копировать список» копирует весь список."
+            ),
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=640,
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 12))
+
+        text_frame = tk.Frame(
+            content,
+            background=COLORS["surface_alt"],
+        )
+        text_frame.grid(row=1, column=0, sticky="nsew")
+        text_frame.columnconfigure(0, weight=1)
+        text_frame.rowconfigure(0, weight=1)
+        fields_text = tk.Text(
+            text_frame,
+            wrap="word",
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            selectbackground=COLORS["accent"],
+            selectforeground="#0B1220",
+            relief="flat",
+            borderwidth=0,
+            padx=16,
+            pady=14,
+            font=("Segoe UI", 10),
+            cursor="xterm",
+            takefocus=True,
+        )
+        fields_text.grid(row=0, column=0, sticky="nsew")
+        fields_text.insert(
+            "1.0",
+            (
+                "Вставьте нужные поля в шаблон Word в точности в этом "
+                "формате. Поля можно размещать в тексте, таблицах и "
+                "колонтитулах.\n\n"
+                + fields
+            ),
+        )
+        fields_text.configure(state="disabled")
+        scrollbar = ttk.Scrollbar(
+            text_frame,
+            orient="vertical",
+            command=fields_text.yview,
+            style="FieldNote.Vertical.TScrollbar",
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        fields_text.configure(yscrollcommand=scrollbar.set)
+
+        actions = tk.Frame(content, background=COLORS["surface"])
+        actions.grid(row=2, column=0, sticky="e", pady=(14, 0))
+
+        def copy_fields():
+            dialog.clipboard_clear()
+            dialog.clipboard_append(fields_text.get("1.0", "end-1c"))
+
+        tk.Button(
+            actions,
+            text="Копировать список",
+            command=copy_fields,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=14,
+            pady=8,
+            cursor="hand2",
+        ).pack(side="left", padx=(0, 8))
+        tk.Button(
+            actions,
+            text="Закрыть",
+            command=dialog.destroy,
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=18,
+            pady=8,
+            cursor="hand2",
+        ).pack(side="left")
+
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() - dialog.winfo_width()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - dialog.winfo_height()) // 2
+        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self._darken_system_title_bar(dialog)
+        dialog.grab_set()
+        fields_text.focus_set()
+        self.wait_window(dialog)
+
+    def _generate_contractor_claim(self):
+        contractor_name = self.claim_contractor_combo.get().strip()
+        selected_indices = self.claim_protocol_list.curselection()
+        include_absence = self.claim_include_absence_var.get()
+        include_nonperformance = (
+            self.claim_include_nonperformance_var.get()
+        )
+        template_path = Path(self.claim_template_path_var.get().strip())
+        if not contractor_name:
+            messagebox.showwarning(
+                "Не выбран подрядчик",
+                "Выберите подрядчика для претензии.",
+                parent=self,
+            )
+            return
+        if not selected_indices:
+            messagebox.showwarning(
+                "Не выбраны протоколы",
+                "Выберите один или несколько протоколов.",
+                parent=self,
+            )
+            return
+        if not include_absence and not include_nonperformance:
+            messagebox.showwarning(
+                "Не выбрано основание",
+                "Отметьте непосещение совещания, невыполнение пунктов "
+                "протокола или оба основания.",
+                parent=self,
+            )
+            return
+        if not template_path.is_file() or template_path.suffix.lower() != ".docx":
+            messagebox.showwarning(
+                "Не выбран шаблон Word",
+                "Выберите существующий файл шаблона с расширением .docx.",
+                parent=self,
+            )
+            return
+
+        selected_protocols = [
+            self.claim_protocol_rows[index]
+            for index in selected_indices
+            if index < len(self.claim_protocol_rows)
+        ]
+        if len(selected_protocols) != len(selected_indices):
+            messagebox.showerror(
+                "Список протоколов изменился",
+                "Обновите список протоколов и повторите выбор.",
+                parent=self,
+            )
+            self._refresh_claim_options()
+            return
+
+        try:
+            absences, unfulfilled_items = _claim_protocol_incidents(
+                selected_protocols,
+                contractor_name,
+                include_absence,
+                include_nonperformance,
+            )
+            if include_absence and not absences:
+                raise ValueError(
+                    "В выбранных протоколах подрядчик не отмечен "
+                    "как отсутствовавший. Снимите отметку о непосещении "
+                    "или выберите другие протоколы."
+                )
+            if include_nonperformance and not unfulfilled_items:
+                raise ValueError(
+                    "В выбранных протоколах нет пунктов со статусом "
+                    "«Не выполнено» для этого подрядчика. Снимите отметку "
+                    "о невыполнении или выберите другие протоколы."
+                )
+            document = Document(str(template_path))
+            found_fields = _docx_template_fields(document)
+            unknown_fields = sorted(
+                found_fields.difference(CLAIM_TEMPLATE_FIELDS)
+            )
+            if unknown_fields:
+                raise ValueError(
+                    "В шаблоне найдены неизвестные поля: "
+                    + ", ".join(f"{{{{{field}}}}}" for field in unknown_fields)
+                    + ". Проверьте список доступных полей."
+                )
+
+            with sqlite3.connect(DB_PATH) as connection:
+                settings = dict(
+                    connection.execute(
+                        """
+                        SELECT key, value
+                        FROM object_settings
+                        WHERE key IN (
+                            'our_org_name', 'our_org_short_name',
+                            'our_org_inn', 'our_org_address'
+                        )
+                        """
+                    ).fetchall()
+                )
+                contractor = connection.execute(
+                    """
+                    SELECT inn, email, legal_address
+                    FROM contractors
+                    WHERE organization_name = ?
+                    ORDER BY id
+                    LIMIT 1
+                    """,
+                    (contractor_name,),
+                ).fetchone()
+
+            protocols_text = [
+                f'№{protocol["number"] or "—"}'
+                for protocol in selected_protocols
+            ]
+            dates_text = [
+                protocol["date"] or "—"
+                for protocol in selected_protocols
+            ]
+            values = {
+                "claim_date": datetime.now().strftime("%d.%m.%Y"),
+                "organization_name": settings.get("our_org_name", ""),
+                "organization_short_name": settings.get(
+                    "our_org_short_name",
+                    "",
+                ),
+                "organization_inn": settings.get("our_org_inn", ""),
+                "organization_address": settings.get(
+                    "our_org_address",
+                    "",
+                ),
+                "contractor_name": contractor_name,
+                "contractor_inn": contractor[0] if contractor else "",
+                "contractor_email": contractor[1] if contractor else "",
+                "contractor_address": contractor[2] if contractor else "",
+                "protocol_numbers": "; ".join(protocols_text),
+                "protocol_dates": "; ".join(dates_text),
+                "meeting_dates": "; ".join(dates_text),
+                "absence_details": "\n".join(
+                    f"{label}: подрядчик отсутствовал на совещании."
+                    for label in absences
+                ),
+                "absence_protocols": "; ".join(
+                    label.split(" от ", 1)[0]
+                    for label in absences
+                ),
+                "unfulfilled_items": "\n".join(unfulfilled_items),
+                "unfulfilled_count": len(unfulfilled_items),
+            }
+            for paragraph in _iter_docx_paragraphs(document):
+                _replace_docx_paragraph_fields(paragraph, values)
+
+            contractor_part = re.sub(
+                r'[<>:"/\\|?*\x00-\x1f]',
+                "-",
+                contractor_name,
+            ).strip(" .-")
+            initial_name = (
+                f"Претензия - {contractor_part or 'подрядчик'} - "
+                f"{datetime.now():%d.%m.%Y}.docx"
+            )
+            output_path = filedialog.asksaveasfilename(
+                parent=self,
+                title="Сохранить претензию",
+                initialfile=initial_name,
+                defaultextension=".docx",
+                filetypes=(("Документы Word", "*.docx"),),
+            )
+            if not output_path:
+                return
+            document.save(output_path)
+        except (
+            OSError,
+            sqlite3.Error,
+            ValueError,
+            KeyError,
+            zipfile.BadZipFile,
+            PackageNotFoundError,
+            XMLSyntaxError,
+        ) as error:
+            messagebox.showerror(
+                "Не удалось сформировать претензию",
+                str(error),
+                parent=self,
+            )
+            return
+
+        self.claim_status_label.configure(
+            text=f"Документ сохранён: {Path(output_path).name}",
+            foreground=COLORS["accent"],
+        )
 
     def _build_protocol_database_page(self, parent):
         page = ttk.Frame(parent, style="App.TFrame")
@@ -4828,6 +5675,14 @@ class FieldNoteApp(tk.Tk):
                         contractor_id, {}
                     )[director_name.strip()] = director_basis.strip()
             people.extend(people_by_contractor.get(contractor_id, []))
+            contracts = list(dict.fromkeys(contracts))
+            formatted_contracts = [
+                (
+                    self._format_protocol_contract(*contract),
+                    str(contract[2] or "").strip(),
+                )
+                for contract in contracts
+            ]
             organizations[name] = {
                 "inn": inn,
                 "people": list(dict.fromkeys(people)),
@@ -4835,9 +5690,9 @@ class FieldNoteApp(tk.Tk):
                     contractor_id, {}
                 ),
                 "contracts": [
-                    self._format_protocol_contract(*contract)
-                    for contract in dict.fromkeys(contracts)
+                    formatted for formatted, _subject in formatted_contracts
                 ],
+                "contract_subjects": dict(formatted_contracts),
                 "is_our_organization": bool(is_our_organization),
             }
         return organizations
@@ -8654,8 +9509,12 @@ class FieldNoteApp(tk.Tk):
                 "index": index,
                 "organization": str(task.get("organization") or "").strip(),
                 "content": str(task.get("content") or "").strip(),
-                "contract_subject": _telegram_contract_subject(
-                    {"contract": task.get("contract")}
+                "contract_subject": self.protocol_organizations.get(
+                    str(task.get("organization") or "").strip(),
+                    {},
+                ).get("contract_subjects", {}).get(
+                    str(task.get("contract") or "").strip(),
+                    "",
                 ),
                 "responsible": "\n".join(
                     value for value in responsible_details if value
@@ -9111,17 +9970,153 @@ class FieldNoteApp(tk.Tk):
             style="PageSubtitle.TLabel",
         ).pack(anchor="w", pady=(4, 0))
 
+        settings_content = ttk.Frame(self.settings_view, style="App.TFrame")
+        settings_content.grid(
+            row=1,
+            column=0,
+            sticky="nsew",
+            padx=32,
+            pady=(14, 32),
+        )
+        settings_content.columnconfigure(0, weight=1)
+        settings_content.rowconfigure(0, weight=1)
+        self.settings_canvas = tk.Canvas(
+            settings_content,
+            background=COLORS["window"],
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.settings_canvas.grid(row=0, column=0, sticky="nsew")
+        settings_scrollbar = ttk.Scrollbar(
+            settings_content,
+            orient="vertical",
+            command=self.settings_canvas.yview,
+            style="FieldNote.Vertical.TScrollbar",
+        )
+        settings_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.settings_canvas.configure(yscrollcommand=settings_scrollbar.set)
         card = tk.Frame(
-            self.settings_view,
+            self.settings_canvas,
             background=COLORS["surface"],
             highlightbackground=COLORS["border"],
             highlightthickness=1,
         )
-        card.grid(row=1, column=0, sticky="new", padx=32, pady=(14, 32))
+        card_window = self.settings_canvas.create_window(
+            (0, 0),
+            window=card,
+            anchor="nw",
+        )
+        card.bind(
+            "<Configure>",
+            lambda _event: self.settings_canvas.configure(
+                scrollregion=self.settings_canvas.bbox("all")
+            ),
+        )
+        self.settings_canvas.bind(
+            "<Configure>",
+            lambda event: self.settings_canvas.itemconfigure(
+                card_window,
+                width=event.width,
+            ),
+        )
         card.columnconfigure(0, weight=1)
 
+        feedback = ttk.Frame(
+            card,
+            style="Surface.TFrame",
+            padding=(24, 24, 24, 20),
+        )
+        feedback.grid(row=0, column=0, sticky="ew")
+        feedback.columnconfigure(0, weight=1)
+        ttk.Label(
+            feedback,
+            text="Обратная связь",
+            style="Section.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        feedback_message = tk.Label(
+            feedback,
+            text=(
+                "Я развиваю этот проект в одиночку и буду рад любой обратной "
+                "связи. Если столкнулись с ошибкой, по возможности "
+                "прикрепите скриншот и опишите, что пошло не так — это очень "
+                "поможет всё исправить."
+            ),
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 10),
+            anchor="w",
+            justify="left",
+            wraplength=600,
+        )
+        feedback_message.grid(
+            row=1,
+            column=0,
+            sticky="ew",
+            pady=(10, 0),
+        )
+        feedback.bind(
+            "<Configure>",
+            lambda event: feedback_message.configure(
+                wraplength=max(300, event.width - 48)
+            ),
+        )
+        feedback_contact = ttk.Frame(feedback, style="Surface.TFrame")
+        feedback_contact.grid(
+            row=2,
+            column=0,
+            sticky="w",
+            pady=(16, 0),
+        )
+        ttk.Label(
+            feedback_contact,
+            text="Пишите по адресу:",
+            style="Section.TLabel",
+        ).grid(row=0, column=0, sticky="w", padx=(0, 10))
+        tk.Label(
+            feedback_contact,
+            text=FEEDBACK_EMAIL,
+            background=COLORS["surface"],
+            foreground=COLORS["accent"],
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=0, column=1, sticky="w", padx=(0, 14))
+        tk.Button(
+            feedback_contact,
+            text="Скопировать почту",
+            command=self._copy_feedback_email,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=14,
+            pady=8,
+            cursor="hand2",
+        ).grid(row=0, column=2, sticky="w")
+        self.feedback_copy_status = tk.Label(
+            feedback,
+            text="",
+            background=COLORS["surface"],
+            foreground=COLORS["accent"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.feedback_copy_status.grid(
+            row=3,
+            column=0,
+            sticky="w",
+            pady=(8, 0),
+        )
+        tk.Frame(card, height=1, background=COLORS["border"]).grid(
+            row=1,
+            column=0,
+            sticky="ew",
+            padx=24,
+        )
+
         form = ttk.Frame(card, style="Surface.TFrame")
-        form.grid(row=0, column=0, sticky="ew", padx=24, pady=24)
+        form.grid(row=2, column=0, sticky="ew", padx=24, pady=24)
         form.columnconfigure(0, weight=1)
 
         ttk.Label(
@@ -9373,6 +10368,229 @@ class FieldNoteApp(tk.Tk):
             sticky="ew",
             pady=(12, 0),
         )
+        ttk.Separator(form, orient="horizontal").grid(
+            row=15,
+            column=0,
+            sticky="ew",
+            pady=(24, 20),
+        )
+        ttk.Label(
+            form,
+            text="Резервная копия данных",
+            style="Section.TLabel",
+        ).grid(row=16, column=0, sticky="w")
+        tk.Label(
+            form,
+            text=(
+                "Экспортируйте базу приложения в файл SFieldNote с датой "
+                "создания или восстановите данные из ранее сохранённой базы. "
+                "Импорт заменит текущие данные."
+            ),
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+            wraplength=700,
+            justify="left",
+        ).grid(row=17, column=0, sticky="ew", pady=(8, 12))
+        backup_actions = ttk.Frame(form, style="Surface.TFrame")
+        backup_actions.grid(row=18, column=0, sticky="w")
+        for label, command in (
+            ("Экспортировать данные", self._export_application_data),
+            ("Импортировать данные", self._import_application_data),
+        ):
+            tk.Button(
+                backup_actions,
+                text=label,
+                command=command,
+                background=COLORS["surface_alt"],
+                foreground=COLORS["text"],
+                activebackground=COLORS["border"],
+                activeforeground=COLORS["text"],
+                borderwidth=0,
+                relief="flat",
+                font=("Segoe UI", 9),
+                padx=14,
+                pady=8,
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 8))
+
+    @staticmethod
+    def _validate_application_backup(path):
+        required_columns = {
+            "object_settings": {"key", "value"},
+            "responsible_persons": {
+                "id",
+                "position",
+                "organization",
+                "full_name",
+                "sort_order",
+            },
+            "contractors": {
+                "id",
+                "inn",
+                "organization_name",
+                "email",
+                "legal_address",
+                "is_our_organization",
+            },
+            "contractor_responsible_persons": {
+                "id",
+                "contractor_id",
+                "full_name",
+                "authority_document",
+                "sort_order",
+            },
+            "contractor_contracts": {
+                "id",
+                "contractor_id",
+                "contract_number",
+                "contract_date",
+                "contract_subject",
+                "sort_order",
+            },
+            "protocols": {
+                "id",
+                "protocol_number",
+                "protocol_date",
+                "snapshot_json",
+                "created_at",
+            },
+        }
+        with closing(
+            sqlite3.connect(
+                f"{path.resolve().as_uri()}?mode=ro",
+                uri=True,
+            )
+        ) as connection:
+            integrity = connection.execute(
+                "PRAGMA integrity_check"
+            ).fetchone()
+            if not integrity or integrity[0] != "ok":
+                raise ValueError("Файл базы данных повреждён.")
+            for table, expected_columns in required_columns.items():
+                columns = {
+                    row[1]
+                    for row in connection.execute(
+                        f"PRAGMA table_info({table})"
+                    )
+                }
+                if not expected_columns.issubset(columns):
+                    raise ValueError(
+                        f"Файл не является резервной копией FieldNote: "
+                        f"в таблице «{table}» отсутствуют данные."
+                    )
+            for (snapshot_json,) in connection.execute(
+                "SELECT snapshot_json FROM protocols"
+            ):
+                snapshot = json.loads(snapshot_json)
+                if not isinstance(snapshot, dict):
+                    raise ValueError(
+                        "В резервной копии найдены некорректные данные "
+                        "протокола."
+                    )
+
+    def _export_application_data(self):
+        selected_path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Экспортировать данные FieldNote",
+            initialfile=f"SFieldNote ({datetime.now():%d.%m.%Y}).db",
+            defaultextension=".db",
+            filetypes=(("База данных SQLite", "*.db"),),
+        )
+        if not selected_path:
+            return
+        destination_path = Path(selected_path).resolve()
+        if destination_path == DB_PATH.resolve():
+            messagebox.showerror(
+                "Неверный файл экспорта",
+                "Нельзя перезаписать рабочую базу данных приложения.",
+                parent=self,
+            )
+            return
+        try:
+            with closing(sqlite3.connect(DB_PATH)) as source, closing(
+                sqlite3.connect(destination_path)
+            ) as destination:
+                source.backup(destination)
+        except (OSError, sqlite3.Error) as error:
+            messagebox.showerror(
+                "Не удалось экспортировать данные",
+                str(error),
+                parent=self,
+            )
+            return
+        messagebox.showinfo(
+            "Экспорт завершён",
+            f"Резервная копия сохранена:\n{destination_path}",
+            parent=self,
+        )
+
+    def _import_application_data(self):
+        selected_path = filedialog.askopenfilename(
+            parent=self,
+            title="Выберите резервную копию FieldNote",
+            filetypes=(("База данных SQLite", "*.db *.sqlite *.sqlite3"),),
+        )
+        if not selected_path:
+            return
+        source_path = Path(selected_path).resolve()
+        if source_path == DB_PATH.resolve():
+            messagebox.showwarning(
+                "Импорт данных",
+                "Выбрана текущая рабочая база данных.",
+                parent=self,
+            )
+            return
+        if not messagebox.askyesno(
+            "Заменить текущие данные?",
+            (
+                "Текущая база данных будет заменена выбранной резервной "
+                "копией. Перед заменой файл будет проверен. Продолжить?"
+            ),
+            parent=self,
+            yes_text="Импортировать",
+            no_text="Отмена",
+        ):
+            return
+
+        staging_path = DB_PATH.with_name(
+            f"{DB_PATH.name}.import-{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            self._flush_pending_field_saves()
+            self._validate_application_backup(source_path)
+            with closing(sqlite3.connect(source_path)) as source, closing(
+                sqlite3.connect(staging_path)
+            ) as staging:
+                source.backup(staging)
+            self._validate_application_backup(staging_path)
+            os.replace(staging_path, DB_PATH)
+        except (
+            OSError,
+            sqlite3.Error,
+            TypeError,
+            ValueError,
+        ) as error:
+            if staging_path.exists():
+                staging_path.unlink()
+            messagebox.showerror(
+                "Не удалось импортировать данные",
+                str(error),
+                parent=self,
+            )
+            return
+
+        messagebox.showinfo(
+            "Импорт завершён",
+            (
+                "Данные восстановлены. Приложение закроется, чтобы открыть "
+                "импортированную базу при следующем запуске."
+            ),
+            parent=self,
+        )
+        self._closing = True
+        self.destroy()
 
     def _show_dadata_instruction(self):
         dialog = tk.Toplevel(self)
@@ -10268,8 +11486,8 @@ class FieldNoteApp(tk.Tk):
                 "bar",
             ),
             (
-                "Разделение по типам работ",
-                analytics["category_rows"],
+                "Воронка статусов (круговая)",
+                analytics["status_rows"],
                 "pie",
             ),
         )
@@ -10588,12 +11806,18 @@ class FieldNoteApp(tk.Tk):
     def _draw_protocol_analytics_pie_chart(self, canvas, rows):
         canvas.delete("all")
         width = max(canvas.winfo_width(), 240)
-        canvas.configure(height=220)
+        active_rows = [
+            (index, label, count)
+            for index, (label, count) in enumerate(rows)
+            if count > 0
+        ]
+        chart_height = max(220, 44 + 48 * len(active_rows))
+        canvas.configure(height=chart_height)
         total = sum(max(count, 0) for _, count in rows)
         if not total:
             canvas.create_text(
                 width // 2,
-                110,
+                chart_height // 2,
                 text="Нет данных",
                 fill=COLORS["muted"],
                 font=("Segoe UI", 9),
@@ -10609,18 +11833,17 @@ class FieldNoteApp(tk.Tk):
         start_angle = 90
         diameter = min(144, max(96, int(width * 0.4)))
         radius = diameter // 2
-        center_x, center_y = radius + 10, 110
+        center_x, center_y = radius + 10, chart_height // 2
         legend_x = center_x + radius + 20
         legend_width = max(80, width - legend_x - 10)
-        active_rows = [
-            (index, label, count)
-            for index, (label, count) in enumerate(rows)
-            if count > 0
-        ]
         legend_index = 0
         for index, label, count in active_rows:
             extent = 360 * count / total
-            color = palette[index % len(palette)]
+            color_index = ANALYTICS_STATUS_PALETTE_INDEX.get(
+                str(label).strip(),
+                index,
+            )
+            color = palette[color_index % len(palette)]
             if len(active_rows) == 1:
                 canvas.create_oval(
                     center_x - radius,
@@ -10651,7 +11874,7 @@ class FieldNoteApp(tk.Tk):
                     width=2,
                 )
             start_angle += extent
-            legend_y = 64 + legend_index * 82
+            legend_y = 36 + legend_index * 48
             legend_index += 1
             canvas.create_rectangle(
                 legend_x,
@@ -11256,6 +12479,7 @@ class FieldNoteApp(tk.Tk):
             self.reference_tabs.grid()
             self.reference_content.grid()
         elif page_name == "settings":
+            self.settings_canvas.yview_moveto(0)
             self.settings_view.grid()
             self.settings_view.tkraise()
         else:
@@ -11274,6 +12498,9 @@ class FieldNoteApp(tk.Tk):
                     return
             elif page_name == "analytics":
                 self._refresh_general_analytics()
+            elif page_name == "claims":
+                if not self._refresh_claim_options():
+                    return
             page_key = internal_pages.get(page_name, page_name)
             page = self.empty_pages[page_key]
             page.grid()
@@ -14833,13 +16060,14 @@ class FieldNoteApp(tk.Tk):
             return drawing
 
         def pie_drawing(rows, drawing_width, height=150):
-            drawing = Drawing(drawing_width, height)
-            chart_background(drawing)
             active_rows = [
                 (label, count)
                 for label, count in rows
                 if count > 0
             ]
+            height = max(height, 54 + 48 * len(active_rows))
+            drawing = Drawing(drawing_width, height)
+            chart_background(drawing)
             total = sum(count for _, count in active_rows)
             if not total:
                 drawing.add(
@@ -14867,7 +16095,11 @@ class FieldNoteApp(tk.Tk):
             start_angle = 90
             for index, (label, count) in enumerate(active_rows):
                 extent = 360 * count / total
-                fill_color = palette[index % len(palette)]
+                color_index = ANALYTICS_STATUS_PALETTE_INDEX.get(
+                    str(label).strip(),
+                    index,
+                )
+                fill_color = palette[color_index % len(palette)]
                 if len(active_rows) == 1:
                     drawing.add(
                         Circle(
@@ -14910,7 +16142,7 @@ class FieldNoteApp(tk.Tk):
                         else (str(label),)
                     )
                 )
-                y = height - 31 - index * 58
+                y = height - 31 - index * 48
                 drawing.add(
                     Rect(
                         legend_x,
@@ -14952,8 +16184,8 @@ class FieldNoteApp(tk.Tk):
                 bar_drawing(analytics["status_rows"], chart_drawing_width),
             ),
             (
-                "Разделение по типам работ",
-                pie_drawing(analytics["category_rows"], chart_drawing_width),
+                "Воронка статусов (круговая)",
+                pie_drawing(analytics["status_rows"], chart_drawing_width),
             ),
         )
         chart_title_style = ParagraphStyle(
