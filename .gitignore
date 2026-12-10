@@ -1,2 +1,12 @@
 /.dadata_api_key*
 /.telegram_settings*
+/.venv-build/
+/build/
+/build-debug/
+/build-temp/
+/dist/
+/dist-build/
+/dist-debug/
+/installer/
+/__pycache__/
+/fieldnote-template.db

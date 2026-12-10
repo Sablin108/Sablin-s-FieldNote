@@ -17,6 +17,8 @@ import re
 import queue
 import uuid
 import os
+import shutil
+import sys
 import zipfile
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
@@ -253,9 +255,31 @@ ANALYTICS_STATUS_PALETTE_INDEX = {
     "На проверке": 0,
 }
 
-DB_PATH = Path(__file__).resolve().parent / "fieldnote.db"
-API_KEY_PATH = Path(__file__).resolve().parent / ".dadata_api_key"
-TELEGRAM_SETTINGS_PATH = Path(__file__).resolve().parent / ".telegram_settings"
+def _resource_path(relative_path):
+    base_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base_path / relative_path
+
+
+def _application_data_path():
+    if getattr(sys, "frozen", False):
+        local_app_data = os.environ.get(
+            "LOCALAPPDATA",
+            str(Path.home() / "AppData" / "Local"),
+        )
+        data_path = Path(local_app_data) / "Sablin's FieldNote"
+        data_path.mkdir(parents=True, exist_ok=True)
+        database_path = data_path / "fieldnote.db"
+        bundled_database = _resource_path("fieldnote-template.db")
+        if not database_path.exists() and bundled_database.exists():
+            shutil.copy2(bundled_database, database_path)
+        return data_path
+    return Path(__file__).resolve().parent
+
+
+APPLICATION_DATA_PATH = _application_data_path()
+DB_PATH = APPLICATION_DATA_PATH / "fieldnote.db"
+API_KEY_PATH = APPLICATION_DATA_PATH / ".dadata_api_key"
+TELEGRAM_SETTINGS_PATH = APPLICATION_DATA_PATH / ".telegram_settings"
 FEEDBACK_EMAIL = "sablin.artem@mail.ru"
 CLAIM_TEMPLATE_FIELDS = {
     "claim_date": "Дата формирования претензии",
@@ -2557,8 +2581,12 @@ class FieldNoteApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Sablin's FieldNote")
+        icon_path = _resource_path("assets/app.ico")
+        if icon_path.exists():
+            self.iconbitmap(default=str(icon_path))
         self.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
         self.minsize(980, 680)
+        self.state("zoomed")
         self.configure(background=COLORS["window"])
         self._transparent_window_icon = None
         self._pending_field_saves = {}
