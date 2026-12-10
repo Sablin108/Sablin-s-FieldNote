@@ -25,9 +25,12 @@ from http.client import HTTPException
 from PIL import Image, ImageDraw, ImageFont
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.shared import Pt
 from docx.opc.exceptions import PackageNotFoundError
 from docx.table import Table as DocxTable
 from docx.text.paragraph import Paragraph as DocxParagraph
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from lxml.etree import XMLSyntaxError
 from openpyxl import Workbook
 from openpyxl.cell.cell import MergedCell
@@ -271,11 +274,19 @@ CLAIM_TEMPLATE_FIELDS = {
         "Должность руководителя подрядчика в дательном падеже"
     ),
     "contract_sentence": "Фраза о выбранном договоре или договорах",
+    "claim_fine_amount": "Сумма штрафа за невыполненные поручения",
+    "claim_total_fine_amount": "Общая сумма штрафов",
+    "absence_dates": "Даты протоколов совещаний, на которых подрядчик отсутствовал",
+    "absence_fine_amount": "Сумма штрафа за непосещение совещаний",
+    "absence_fine_rate": "Размер штрафа за одно непосещение совещания",
     "protocol_numbers": "Номера выбранных протоколов",
     "protocol_dates": "Даты выбранных протоколов",
     "meeting_dates": "Даты совещаний",
     "absence_details": "Протоколы, на которых подрядчик отсутствовал",
     "absence_protocols": "Номера протоколов с отсутствием подрядчика",
+    "claim_protocol_references": (
+        "Протоколы по невыполнению и непосещению совещаний"
+    ),
     "unfulfilled_items": "Таблица невыполненных поручений",
     "unfulfilled_count": "Количество невыполненных пунктов",
 }
@@ -439,6 +450,318 @@ def _format_claim_contract_sentence(
     return f"{verb} {contract_list}".rstrip().rstrip(".")
 
 
+def _parse_claim_date(value):
+    text = str(value or "").strip()
+    for date_format in ("%d.%m.%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text, date_format).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_claim_amount(value):
+    normalized = str(value or "").replace("\u00a0", "").replace(" ", "")
+    try:
+        return Decimal(normalized.replace(",", ".")) if normalized else None
+    except InvalidOperation:
+        return None
+
+
+def _claim_fine_rate(settings, contract_date, setting_prefix):
+    current_amount = _parse_claim_amount(settings.get(setting_prefix))
+    if current_amount is None:
+        raise ValueError("Не задан текущий размер штрафа.")
+    if settings.get(f"{setting_prefix}_adjusted") != "1":
+        return current_amount
+
+    effective_date = _parse_claim_date(
+        settings.get(f"{setting_prefix}_effective_date")
+    )
+    if effective_date is None:
+        raise ValueError(
+            "Не задана корректная дата изменения размера штрафа."
+        )
+    if contract_date is None:
+        raise ValueError("Не удалось определить дату договора.")
+    if contract_date < effective_date:
+        previous_amount = _parse_claim_amount(
+            settings.get(f"{setting_prefix}_previous")
+        )
+        if previous_amount is None:
+            raise ValueError("Не задан прошлый размер штрафа.")
+        return previous_amount
+    return current_amount
+
+
+def _russian_integer_words(value):
+    units = (
+        "",
+        "один",
+        "два",
+        "три",
+        "четыре",
+        "пять",
+        "шесть",
+        "семь",
+        "восемь",
+        "девять",
+        "десять",
+        "одиннадцать",
+        "двенадцать",
+        "тринадцать",
+        "четырнадцать",
+        "пятнадцать",
+        "шестнадцать",
+        "семнадцать",
+        "восемнадцать",
+        "девятнадцать",
+    )
+    tens = (
+        "",
+        "",
+        "двадцать",
+        "тридцать",
+        "сорок",
+        "пятьдесят",
+        "шестьдесят",
+        "семьдесят",
+        "восемьдесят",
+        "девяносто",
+    )
+    hundreds = (
+        "",
+        "сто",
+        "двести",
+        "триста",
+        "четыреста",
+        "пятьсот",
+        "шестьсот",
+        "семьсот",
+        "восемьсот",
+        "девятьсот",
+    )
+    scales = (
+        (1_000_000_000_000, ("триллион", "триллиона", "триллионов")),
+        (1_000_000_000, ("миллиард", "миллиарда", "миллиардов")),
+        (1_000_000, ("миллион", "миллиона", "миллионов")),
+        (1_000, ("тысяча", "тысячи", "тысяч")),
+    )
+
+    def plural_form(number, forms):
+        remainder = number % 100
+        if remainder % 10 == 1 and remainder != 11:
+            return forms[0]
+        if (
+            1 < remainder % 10 < 5
+            and not 11 < remainder < 15
+        ):
+            return forms[1]
+        return forms[2]
+
+    def under_thousand(number, feminine=False):
+        words = []
+        hundred = number // 100
+        if hundred:
+            words.append(hundreds[hundred])
+        remainder = number % 100
+        if remainder < 20:
+            if remainder == 1 and feminine:
+                words.append("одна")
+            elif remainder == 2 and feminine:
+                words.append("две")
+            elif remainder:
+                words.append(units[remainder])
+        else:
+            words.append(tens[remainder // 10])
+            if remainder % 10:
+                words.append(units[remainder % 10])
+        return " ".join(words)
+
+    number = int(value)
+    if number == 0:
+        return "ноль"
+    words = []
+    for scale, forms in scales:
+        chunk = number // scale
+        if not chunk:
+            continue
+        number %= scale
+        words.append(under_thousand(chunk, scale == 1_000))
+        words.append(plural_form(chunk, forms))
+    if number:
+        words.append(under_thousand(number))
+    return " ".join(words)
+
+
+def _format_claim_fine_amount(amount):
+    amount = Decimal(amount).quantize(Decimal("0.01"))
+    rubles = int(amount)
+    kopecks = int((amount - rubles) * 100)
+    ruble_form = (
+        "рубль"
+        if rubles % 10 == 1 and rubles % 100 != 11
+        else "рубля"
+        if 1 < rubles % 10 < 5 and not 10 < rubles % 100 < 20
+        else "рублей"
+    )
+    kopeck_form = (
+        "копейка"
+        if kopecks % 10 == 1 and kopecks % 100 != 11
+        else "копейки"
+        if 1 < kopecks % 10 < 5 and not 10 < kopecks % 100 < 20
+        else "копеек"
+    )
+    rubles_text = f"{rubles:,}".replace(",", " ")
+    return (
+        f"{rubles_text} ({_russian_integer_words(rubles)}) {ruble_form} "
+        f"{kopecks:02d} {kopeck_form}"
+    )
+
+
+def _parse_claim_formatted_amount(value):
+    match = re.match(r"([\d ]+)", str(value or "").strip())
+    if not match:
+        return Decimal("0")
+    return Decimal(match.group(1).replace(" ", ""))
+
+
+def _claim_contract_date(contract_text, selected_contracts):
+    normalized_contract = re.sub(r"\s+", " ", contract_text).strip().casefold()
+    if not normalized_contract:
+        if len(selected_contracts) == 1:
+            return _parse_claim_date(selected_contracts[0]["date"])
+        return None
+
+    for contract in selected_contracts:
+        number = str(contract.get("number") or "").strip().casefold()
+        number = number.removeprefix("№").strip()
+        if number and (
+            normalized_contract == number
+            or normalized_contract.startswith(number)
+            or number in normalized_contract
+        ):
+            return _parse_claim_date(contract.get("date"))
+    if len(selected_contracts) == 1:
+        return _parse_claim_date(selected_contracts[0]["date"])
+    return None
+
+
+def _calculate_claim_fine(settings, selected_contracts, unfulfilled_groups):
+    total = Decimal("0")
+    for group in unfulfilled_groups:
+        contract_date = _claim_contract_date(
+            group["contract"],
+            selected_contracts,
+        )
+        rate = _claim_fine_rate(
+            settings,
+            contract_date,
+            "fine_task_delay",
+        )
+        total += rate * group["count"]
+    return _format_claim_fine_amount(total)
+
+
+def _claim_absence_dates(absences):
+    dates = []
+    for label in absences:
+        if " от " not in label:
+            continue
+        date = label.rsplit(" от ", 1)[1].strip().replace("/", ".")
+        if _parse_claim_date(date) is not None and date not in dates:
+            dates.extend([date + "г."])
+    return ", ".join(dates)
+
+
+def _calculate_claim_absence_fine(
+    settings,
+    selected_contracts,
+    absences,
+):
+    if not absences:
+        return ""
+    contract_date = (
+        _parse_claim_date(selected_contracts[0]["date"])
+        if len(selected_contracts) == 1
+        else None
+    )
+    rate = _claim_fine_rate(
+        settings,
+        contract_date,
+        "fine_meeting_absence",
+    )
+    return _format_claim_fine_amount(rate * len(absences))
+
+
+def _calculate_claim_absence_fine_rate(settings, selected_contracts):
+    contract_date = (
+        _parse_claim_date(selected_contracts[0]["date"])
+        if len(selected_contracts) == 1
+        else None
+    )
+    rate = _claim_fine_rate(
+        settings,
+        contract_date,
+        "fine_meeting_absence",
+    )
+    return _format_claim_fine_amount(rate)
+
+
+def _calculate_claim_total_fine_amount(
+    task_fine_amount,
+    absence_fine_amount,
+):
+    return _format_claim_fine_amount(
+        _parse_claim_formatted_amount(task_fine_amount)
+        + _parse_claim_formatted_amount(absence_fine_amount)
+    )
+
+
+def _format_claim_protocol_references(
+    selected_protocols,
+    unfulfilled_groups,
+    absences,
+):
+    referenced_ids = {
+        str(protocol["id"])
+        for protocol in selected_protocols
+        if any(
+            re.search(
+                rf"№{re.escape(str(protocol['number'] or '').strip())}"
+                r"(?:\s|$)",
+                reference,
+            )
+            for group in unfulfilled_groups
+            for reference in group["references"]
+        )
+    }
+    referenced_ids.update(
+        str(protocol["id"])
+        for protocol in selected_protocols
+        if any(
+            re.search(
+                rf"№{re.escape(str(protocol['number'] or '').strip())}"
+                r"(?:\s|$)",
+                label,
+            )
+            for label in absences
+        )
+    )
+
+    references = []
+    for protocol in selected_protocols:
+        if str(protocol["id"]) not in referenced_ids:
+            continue
+        number = str(protocol.get("number") or "—").strip()
+        date = str(protocol.get("date") or "").strip()
+        reference = f"- Протокол производственного совещания №{number}"
+        if date:
+            reference += f" от {date}г."
+        references.append(f"{reference} - 1экз.")
+    return "\n".join(references)
+
+
 def _iter_docx_paragraphs(document):
     def paragraphs_in_table(table):
         for row in table.rows:
@@ -502,8 +825,9 @@ def _process_claim_template_conditionals(document, conditions):
                 if condition_name not in conditions:
                     raise ValueError(
                         f"Неизвестное условие шаблона: {condition_name}. "
-                        "Для галочки невыполнения используйте "
-                        "{% if include_nonperformance %}."
+                        "Используйте {% if include_nonperformance %} или "
+                        "{% if include_absence %}, а также "
+                        "{% if include_nonperformance_and_absence %}."
                     )
                 active_conditions.append(
                     active_conditions[-1] and conditions[condition_name]
@@ -586,6 +910,47 @@ def _replace_docx_paragraph_fields(paragraph, values):
             runs[last_index].text = runs[last_index].text[last_offset + 1:]
 
 
+def _replace_claim_protocol_reference_field(paragraph, value):
+    lines = str(value or "").splitlines()
+    if not lines:
+        _replace_docx_paragraph_fields(
+            paragraph,
+            {"claim_protocol_references": ""},
+        )
+        return
+
+    _replace_docx_paragraph_fields(
+        paragraph,
+        {"claim_protocol_references": lines[0]},
+    )
+    if len(lines) == 1:
+        return
+
+    source_run = paragraph.runs[0] if paragraph.runs else None
+    source_run_properties = (
+        deepcopy(source_run._element.rPr)
+        if source_run is not None and source_run._element.rPr is not None
+        else None
+    )
+    current_paragraph = paragraph._p
+    for line in lines[1:]:
+        new_paragraph = deepcopy(paragraph._p)
+        for child in list(new_paragraph):
+            if child.tag != qn("w:pPr"):
+                new_paragraph.remove(child)
+        run = OxmlElement("w:r")
+        if source_run_properties is not None:
+            run.append(deepcopy(source_run_properties))
+        text = OxmlElement("w:t")
+        if line.startswith(" ") or line.endswith(" "):
+            text.set(qn("xml:space"), "preserve")
+        text.text = line
+        run.append(text)
+        new_paragraph.append(run)
+        current_paragraph.addnext(new_paragraph)
+        current_paragraph = new_paragraph
+
+
 def _insert_claim_unfulfilled_table(document, paragraph, groups):
     headers = (
         "Номер поручения и протокола",
@@ -614,31 +979,44 @@ def _insert_claim_unfulfilled_table(document, paragraph, groups):
 
     for row in table.rows:
         for cell, width in zip(row.cells, column_widths):
-                cell.width = width
+            cell.width = width
     for cell, title in zip(table.rows[0].cells, headers):
         cell.text = title
         for cell_paragraph in cell.paragraphs:
-                cell_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            cell_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            for run in cell_paragraph.runs:
+                run.font.name = "Times New Roman"
+                run.font.size = Pt(10)
+                run._element.rPr.rFonts.set(
+                    qn("w:eastAsia"),
+                    "Times New Roman",
+                )
 
     for group in groups:
         row = table.add_row()
         values = (
-                "\n".join(group["references"]),
-                group["content"],
-                group["due_date"],
-                group["contract"],
+            "\n".join(group["references"]),
+            group["content"],
+            group["due_date"],
+            group["contract"],
         )
         for index, (cell, value, width) in enumerate(
-                zip(row.cells, values, column_widths)
+            zip(row.cells, values, column_widths)
         ):
-                cell.width = width
-                cell.text = value
+            cell.width = width
+            cell.text = value
+            for cell_paragraph in cell.paragraphs:
+                for run in cell_paragraph.runs:
+                    run.font.name = "Times New Roman"
+                    run.font.size = Pt(10)
+                    run._element.rPr.rFonts.set(
+                        qn("w:eastAsia"),
+                        "Times New Roman",
+                    )
                 if index == 2:
-                    for cell_paragraph in cell.paragraphs:
-                        cell_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    cell_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 elif index == 0:
-                    for cell_paragraph in cell.paragraphs:
-                        cell_paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                    cell_paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
 
     table._tbl.getparent().remove(table._tbl)
     if (
@@ -711,9 +1089,11 @@ def _claim_protocol_incidents(
                             "content": content,
                             "due_date": due_date,
                             "contract": contract,
+                            "count": 0,
                         }
                         groups_by_identity[identity] = group
                         unfulfilled_groups.append(group)
+                    group["count"] += 1
                     reference = _claim_task_protocol_reference(
                         protocol,
                         task,
@@ -3975,6 +4355,17 @@ class FieldNoteApp(tk.Tk):
                 "{% if include_nonperformance %}\n"
                 "Текст подводки\n"
                 "{{unfulfilled_items}}\n"
+                "{% endif %}\n\n"
+                "Условный блок для галочки «Непосещение совещания» "
+                "(каждый тег размещайте отдельным абзацем):\n\n"
+                "{% if include_absence %}\n"
+                "Текст подводки\n"
+                "{{absence_details}}\n"
+                "{% endif %}\n\n"
+                "Общий блок для одновременно выбранных оснований "
+                "(каждый тег размещайте отдельным абзацем):\n\n"
+                "{% if include_nonperformance_and_absence %}\n"
+                "Текст-подводка для обоих оснований\n"
                 "{% endif %}"
             ),
         )
@@ -4122,7 +4513,18 @@ class FieldNoteApp(tk.Tk):
             document = Document(str(template_path))
             _process_claim_template_conditionals(
                 document,
-                {"include_nonperformance": include_nonperformance},
+                {
+                    "include_nonperformance": (
+                        include_nonperformance and bool(unfulfilled_items)
+                    ),
+                    "include_absence": include_absence and bool(absences),
+                    "include_nonperformance_and_absence": (
+                        include_nonperformance
+                        and include_absence
+                        and bool(unfulfilled_items)
+                        and bool(absences)
+                    ),
+                },
             )
             found_fields = _docx_template_fields(document)
             unknown_fields = sorted(
@@ -4144,7 +4546,15 @@ class FieldNoteApp(tk.Tk):
                         WHERE key IN (
                             'our_org_name', 'our_org_short_name',
                             'our_org_inn', 'our_org_kpp', 'our_org_ogrn',
-                            'our_org_address', 'object_name'
+                            'our_org_address', 'object_name',
+                            'fine_task_delay',
+                            'fine_task_delay_adjusted',
+                            'fine_task_delay_effective_date',
+                            'fine_task_delay_previous',
+                            'fine_meeting_absence',
+                            'fine_meeting_absence_adjusted',
+                            'fine_meeting_absence_effective_date',
+                            'fine_meeting_absence_previous'
                         )
                         """
                     ).fetchall()
@@ -4179,6 +4589,16 @@ class FieldNoteApp(tk.Tk):
                             paragraph,
                             unfulfilled_items,
                         )
+            task_fine_amount = _calculate_claim_fine(
+                settings,
+                selected_contracts,
+                unfulfilled_items,
+            )
+            absence_fine_amount = _calculate_claim_absence_fine(
+                settings,
+                selected_contracts,
+                absences,
+            )
             values = {
                 "claim_date": datetime.now().strftime("%d.%m.%Y"),
                 "organization_name": _format_claim_organization_name(
@@ -4210,6 +4630,16 @@ class FieldNoteApp(tk.Tk):
                 "contract_sentence": _format_claim_contract_sentence(
                     selected_contracts,
                 ),
+                "claim_fine_amount": task_fine_amount,
+                "claim_total_fine_amount": _calculate_claim_total_fine_amount(
+                    task_fine_amount,
+                    absence_fine_amount,
+                ),
+                "absence_fine_amount": absence_fine_amount,
+                "absence_fine_rate": _calculate_claim_absence_fine_rate(
+                    settings,
+                    selected_contracts,
+                ),
                 "protocol_numbers": "; ".join(protocols_text),
                 "protocol_dates": "; ".join(dates_text),
                 "meeting_dates": "; ".join(dates_text),
@@ -4221,20 +4651,39 @@ class FieldNoteApp(tk.Tk):
                     label.split(" от ", 1)[0]
                     for label in absences
                 ),
+                "absence_dates": _claim_absence_dates(absences),
+                "claim_protocol_references": (
+                    _format_claim_protocol_references(
+                        selected_protocols,
+                        unfulfilled_items,
+                        absences,
+                    )
+                ),
                 "unfulfilled_items": "",
-                "unfulfilled_count": len(unfulfilled_items),
+                "unfulfilled_count": sum(
+                    group["count"] for group in unfulfilled_items
+                ),
             }
             for paragraph in _iter_docx_paragraphs(document):
-                _replace_docx_paragraph_fields(paragraph, values)
+                if re.search(
+                    r"\{\{\s*claim_protocol_references\s*\}\}",
+                    paragraph.text,
+                ):
+                    _replace_claim_protocol_reference_field(
+                        paragraph,
+                        values["claim_protocol_references"],
+                    )
+                else:
+                    _replace_docx_paragraph_fields(paragraph, values)
 
             contractor_part = re.sub(
-                r'[<>:"/\\|?*\x00-\x1f]',
+                r'[<>:/\\|?*\x00-\x1f]',
                 "-",
                 contractor_name,
-            ).strip(" .-")
+            ).replace('"', "").strip(" .-")
             initial_name = (
-                f"Претензия - {contractor_part or 'подрядчик'} - "
-                f"{datetime.now():%d.%m.%Y}.docx"
+                f'Претензия {contractor_part or "подрядчик"} '
+                f'от {datetime.now():%d.%m.%Y}г.docx'
             )
             output_path = filedialog.asksaveasfilename(
                 parent=self,
