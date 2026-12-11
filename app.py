@@ -65,6 +65,7 @@ PROTOCOL_PAGE_NUMBER_OFFSET_MM = 5
 PROTOCOL_PREVIEW_BACKGROUND = "#FFFFFF"
 PROTOCOL_PREVIEW_FOREGROUND = "#000000"
 CONTRACT_DATE_PLACEHOLDER = "ДД/ММ/ГГГГ"
+APP_VERSION = "1.5"
 
 
 def _is_valid_date_input(value):
@@ -2551,8 +2552,19 @@ class _ThemedMessageBox:
     def showinfo(self, title, message, parent=None):
         return parent._show_app_message(title, message, "info")
 
-    def showwarning(self, title, message, parent=None):
-        return parent._show_app_message(title, message, "warning")
+    def showwarning(
+        self,
+        title,
+        message,
+        parent=None,
+        warning_key=None,
+    ):
+        return parent._show_app_message(
+            title,
+            message,
+            "warning",
+            warning_key=warning_key,
+        )
 
     def showerror(self, title, message, parent=None):
         return parent._show_app_message(title, message, "error")
@@ -2593,10 +2605,14 @@ class FieldNoteApp(tk.Tk):
         self._background_results = queue.Queue()
         self._background_executor = ThreadPoolExecutor(max_workers=4)
         self._closing = False
+        self._active_message_dialog = None
+        self._dismissed_warning_keys = set()
         self._protocol_preview_render_generation = 0
         self._protocol_analytics_render_generation = 0
         self._organization_lookup_in_progress = set()
+        self._organization_warning_inn = None
         self._contractor_lookup_in_progress = set()
+        self._contractor_warning_lookup_keys = set()
         self._full_text_tooltip = None
         self._full_text_tooltip_widget = None
         self._full_text_tooltip_text = None
@@ -3473,7 +3489,7 @@ class FieldNoteApp(tk.Tk):
         }
         tk.Label(
             sidebar,
-            text="Версия 1.0.0",
+            text=f"Версия {APP_VERSION}",
             background=COLORS["sidebar"],
             foreground=COLORS["sidebar_muted"],
             font=("Segoe UI", 9),
@@ -3585,8 +3601,19 @@ class FieldNoteApp(tk.Tk):
         kind,
         yes_text="Да",
         no_text="Нет",
+        warning_key=None,
     ):
+        if self._active_message_dialog is not None:
+            return False
+        warning_identity = (kind, title, message, warning_key)
+        if (
+            kind == "warning"
+            and warning_identity in self._dismissed_warning_keys
+        ):
+            return False
+
         dialog = tk.Toplevel(self)
+        self._active_message_dialog = dialog
         dialog.title(title)
         dialog.configure(background=COLORS["window"])
         dialog.resizable(False, False)
@@ -3710,8 +3737,14 @@ class FieldNoteApp(tk.Tk):
         self._darken_system_title_bar(dialog)
         dialog.grab_set()
         dialog.focus_set()
-        self.wait_window(dialog)
-        return confirmed
+        try:
+            self.wait_window(dialog)
+            return confirmed
+        finally:
+            if self._active_message_dialog is dialog:
+                self._active_message_dialog = None
+            if kind == "warning":
+                self._dismissed_warning_keys.add(warning_identity)
 
     @staticmethod
     def _widget_is_within(widget, parent):
@@ -11599,6 +11632,13 @@ class FieldNoteApp(tk.Tk):
                         "протокола."
                     )
 
+    @staticmethod
+    def _restore_application_database(staging_path):
+        with closing(sqlite3.connect(staging_path)) as source, closing(
+            sqlite3.connect(DB_PATH)
+        ) as destination:
+            source.backup(destination)
+
     def _export_application_data(self):
         selected_path = filedialog.asksaveasfilename(
             parent=self,
@@ -11674,7 +11714,8 @@ class FieldNoteApp(tk.Tk):
             ) as staging:
                 source.backup(staging)
             self._validate_application_backup(staging_path)
-            os.replace(staging_path, DB_PATH)
+            self._restore_application_database(staging_path)
+            staging_path.unlink()
         except (
             OSError,
             sqlite3.Error,
@@ -13967,7 +14008,23 @@ class FieldNoteApp(tk.Tk):
         if self._closing:
             return
         inn = self.org_inn_entry.get().strip()
+        if force:
+            self._organization_warning_inn = None
+            self._dismissed_warning_keys.discard(
+                (
+                    "warning",
+                    "Отсутствует API Dadata",
+                    (
+                        "API Dadata не настроен. Заполните наименование "
+                        "организации, КПП, ОГРН и юридический адрес вручную."
+                    ),
+                    inn,
+                )
+            )
         if not _is_valid_inn(inn):
+            if self._organization_warning_inn == inn:
+                return
+            self._organization_warning_inn = inn
             messagebox.showwarning(
                 "Проверка ИНН",
                 "Введите корректный ИНН из 10 или 12 цифр с верными контрольными цифрами.",
@@ -13992,13 +14049,18 @@ class FieldNoteApp(tk.Tk):
             )
             return
         if not api_key:
+            if self._organization_warning_inn == inn:
+                return
+            self._organization_warning_inn = inn
             messagebox.showwarning(
                 "Отсутствует API Dadata",
                 "API Dadata не настроен. Заполните наименование организации, КПП, ОГРН и юридический адрес вручную.",
                 parent=self,
+                warning_key=inn,
             )
             return
 
+        self._organization_warning_inn = None
         payload = json.dumps({"query": inn}).encode("utf-8")
         api_request = request.Request(
             "https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party",
@@ -18425,6 +18487,24 @@ class FieldNoteApp(tk.Tk):
         )
 
     def _refresh_all_contractors(self):
+        try:
+            api_key = self._load_api_key()
+        except (OSError, UnicodeDecodeError) as exception:
+            messagebox.showerror(
+                "Не удалось прочитать ключ Dadata",
+                str(exception),
+                parent=self,
+            )
+            return
+        if not api_key:
+            messagebox.showwarning(
+                "Отсутствует API Dadata",
+                "API Dadata не настроен. Реквизиты подрядчиков можно заполнить вручную.",
+                parent=self,
+                warning_key="bulk-contractors",
+            )
+            return
+
         with sqlite3.connect(DB_PATH) as connection:
             contractors = connection.execute(
                 "SELECT id, inn FROM contractors ORDER BY sort_order, id"
@@ -18450,7 +18530,12 @@ class FieldNoteApp(tk.Tk):
                 parent=self,
             )
 
-    def _lookup_contractor(self, contractor_id, force=False):
+    def _lookup_contractor(
+        self,
+        contractor_id,
+        force=False,
+        show_warning=True,
+    ):
         if self._closing:
             return False
         with sqlite3.connect(DB_PATH) as connection:
@@ -18469,7 +18554,27 @@ class FieldNoteApp(tk.Tk):
         inn = inn.strip()
         if not inn:
             return False
+        lookup_key = (contractor_id, inn)
+        if force:
+            self._contractor_warning_lookup_keys.discard(lookup_key)
+            self._dismissed_warning_keys.discard(
+                (
+                    "warning",
+                    "Отсутствует API Dadata",
+                    (
+                        "API Dadata не настроен. Реквизиты подрядчика "
+                        "можно заполнить вручную."
+                    ),
+                    lookup_key,
+                )
+            )
         if not _is_valid_inn(inn):
+            if (
+                not show_warning
+                or lookup_key in self._contractor_warning_lookup_keys
+            ):
+                return False
+            self._contractor_warning_lookup_keys.add(lookup_key)
             messagebox.showwarning(
                 "Проверка ИНН",
                 "Введите корректный ИНН подрядчика из 10 или 12 цифр.",
@@ -18478,7 +18583,6 @@ class FieldNoteApp(tk.Tk):
             return False
         if not force and last_lookup_inn == inn:
             return False
-        lookup_key = (contractor_id, inn)
         if lookup_key in self._contractor_lookup_in_progress:
             return False
 
@@ -18492,13 +18596,21 @@ class FieldNoteApp(tk.Tk):
             )
             return False
         if not api_key:
+            if (
+                not show_warning
+                or lookup_key in self._contractor_warning_lookup_keys
+            ):
+                return False
+            self._contractor_warning_lookup_keys.add(lookup_key)
             messagebox.showwarning(
                 "Отсутствует API Dadata",
                 "API Dadata не настроен. Реквизиты подрядчика можно заполнить вручную.",
                 parent=self,
+                warning_key=lookup_key,
             )
             return False
 
+        self._contractor_warning_lookup_keys.discard(lookup_key)
         payload = json.dumps({"query": inn}).encode("utf-8")
         api_request = request.Request(
             "https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party",
@@ -19135,7 +19247,10 @@ class FieldNoteApp(tk.Tk):
                             widget.configure(foreground=COLORS["text"])
                         self._update_contractor(cid, current_field, value)
                         if _is_valid_inn(value):
-                            self._lookup_contractor(cid)
+                            self._lookup_contractor(
+                                cid,
+                                show_warning=False,
+                            )
                         return
                     if current_field == "email":
                         if value and not self._validate_email(value):

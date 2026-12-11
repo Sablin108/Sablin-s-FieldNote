@@ -1,5 +1,5 @@
 #define AppName "Sablin's FieldNote"
-#define AppVersion "1.0"
+#define AppVersion "1.5"
 #define AppPublisher "Sablin"
 #define AppExeName "Sablin's FieldNote.exe"
 
