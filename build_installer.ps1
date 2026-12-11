@@ -74,4 +74,4 @@ if ($LASTEXITCODE -ne 0) {
     throw "Installer creation failed."
 }
 
-Write-Host "Done: installer\SablinsFieldNote-Setup-1.5.exe"
+Write-Host "Done: installer\SablinsFieldNote-Setup-1.0.1.exe"
