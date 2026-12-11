@@ -1605,22 +1605,29 @@ def _is_valid_inn(value):
 
 
 def _fetch_dadata_response(api_request):
-    try:
-        with request.urlopen(api_request, timeout=10) as response:
-            return "success", json.loads(response.read().decode("utf-8"))
-    except error.HTTPError as exception:
-        return (
-            "http_error",
-            f"Сервис вернул HTTP {exception.code}: {exception.reason}",
-        )
-    except (
-        error.URLError,
-        TimeoutError,
-        OSError,
-        UnicodeDecodeError,
-        ValueError,
-    ) as exception:
-        return "request_error", str(exception)
+    for attempt in range(3):
+        try:
+            with request.urlopen(api_request, timeout=20) as response:
+                return "success", json.loads(response.read().decode("utf-8"))
+        except error.HTTPError as exception:
+            return (
+                "http_error",
+                f"Сервис вернул HTTP {exception.code}: {exception.reason}",
+            )
+        except (
+            error.URLError,
+            TimeoutError,
+            OSError,
+            UnicodeDecodeError,
+            ValueError,
+        ):
+            if attempt < 2:
+                continue
+            return (
+                "request_error",
+                "Не удалось подключиться к Dadata. Проверьте интернет-соединение "
+                "и повторите попытку.",
+            )
 
 
 def _create_telegram_analytics_image(analytics):
@@ -1848,29 +1855,38 @@ def _telegram_api_request(bot_token, method, payload, content_type):
         data=payload,
         headers={"Content-Type": content_type},
     )
-    try:
-        with request.urlopen(api_request, timeout=20) as response:
-            response_body = response.read()
-    except error.HTTPError as exception:
+    for attempt in range(3):
         try:
-            result = json.loads(exception.read().decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            result = {}
-        description = (
-            result.get("description")
-            if isinstance(result, dict)
-            else None
-        )
-        if description:
-            description = str(description).replace(bot_token, "[скрыт]")
-            return "error", f"Telegram: {description}"
-        return "error", f"Telegram вернул HTTP {exception.code}."
-    except error.URLError as exception:
-        reason = str(exception.reason).replace(bot_token, "[скрыт]")
-        return "error", f"Не удалось подключиться к Telegram: {reason}"
-    except (TimeoutError, OSError, HTTPException) as exception:
-        reason = str(exception).replace(bot_token, "[скрыт]")
-        return "error", f"Ошибка подключения к Telegram: {reason}"
+            with request.urlopen(api_request, timeout=20) as response:
+                response_body = response.read()
+            break
+        except error.HTTPError as exception:
+            try:
+                result = json.loads(exception.read().decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                result = {}
+            description = (
+                result.get("description")
+                if isinstance(result, dict)
+                else None
+            )
+            if description:
+                description = str(description).replace(bot_token, "[скрыт]")
+                return "error", f"Telegram: {description}"
+            return "error", f"Telegram вернул HTTP {exception.code}."
+        except (
+            error.URLError,
+            TimeoutError,
+            OSError,
+            HTTPException,
+        ):
+            if attempt < 2:
+                continue
+            return (
+                "error",
+                "Не удалось подключиться к Telegram. Проверьте интернет-соединение "
+                "и повторите попытку.",
+            )
 
     try:
         result = json.loads(response_body.decode("utf-8"))
@@ -6684,7 +6700,7 @@ class FieldNoteApp(tk.Tk):
         )
         self.protocol_preview_telegram_button = tk.Button(
             preview_actions,
-            text="Отправить в Telegram",
+            text="Отправить аналитику в Telegram",
             command=self._send_protocol_analytics_to_telegram,
             background="#229ED9",
             foreground="#FFFFFF",
@@ -12210,7 +12226,7 @@ class FieldNoteApp(tk.Tk):
     def _on_telegram_analytics_sent(self, result):
         self.protocol_preview_telegram_button.configure(
             state="normal",
-            text="Отправить в Telegram",
+            text="Отправить аналитику в Telegram",
         )
         status, message = result
         if status == "success":
