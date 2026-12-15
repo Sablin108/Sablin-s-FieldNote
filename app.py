@@ -20,11 +20,13 @@ import os
 import shutil
 import sys
 import zipfile
+import ssl
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 
 from PIL import Image, ImageDraw, ImageFont
+import certifi
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Pt
@@ -65,7 +67,18 @@ PROTOCOL_PAGE_NUMBER_OFFSET_MM = 5
 PROTOCOL_PREVIEW_BACKGROUND = "#FFFFFF"
 PROTOCOL_PREVIEW_FOREGROUND = "#000000"
 CONTRACT_DATE_PLACEHOLDER = "ДД/ММ/ГГГГ"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
+
+
+def _windows_font_path(filename):
+    windows_path = Path(os.environ.get("WINDIR", r"C:\Windows"))
+    font_path = windows_path / "Fonts" / filename
+    if font_path.is_file():
+        return font_path
+    raise OSError(f"Не найден системный шрифт: {font_path}")
+
+
+_URL_SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
 
 
 def _is_valid_date_input(value):
@@ -198,6 +211,45 @@ def _deduplicate_analytics_basis_tasks(protocols):
     return deduplicated_tasks
 
 
+def _analytics_protocol_completion_statistics(protocols):
+    statistics = []
+    for protocol in sorted(
+        protocols,
+        key=lambda item: (
+            item["parsed_date"] or datetime.min.date(),
+            item["id"],
+        ),
+    ):
+        tasks = protocol["snapshot"].get("basis_tasks", [])
+        task_count = len(tasks)
+        completed_count = 0
+        for task in tasks:
+            status_lines = str(task.get("status") or "").splitlines()
+            status = status_lines[0].strip() if status_lines else ""
+            if status == "Выполнено":
+                completed_count += 1
+        statistics.append(
+            (
+                str(protocol["number"] or "—"),
+                str(protocol["date"] or "—"),
+                task_count,
+                completed_count,
+                (
+                    f"{completed_count * 100 / task_count:.1f}%"
+                    .replace(".0%", "%")
+                    if task_count
+                    else "—"
+                ),
+            )
+        )
+    return statistics
+
+
+def _analytics_pie_legend_positions(height, row_index):
+    label_y = height - 28 - row_index * 42
+    return label_y, label_y - 13
+
+
 CONTRACTOR_EXPORT_HEADERS = (
     "ИНН",
     "Наименование организации",
@@ -281,6 +333,7 @@ APPLICATION_DATA_PATH = _application_data_path()
 DB_PATH = APPLICATION_DATA_PATH / "fieldnote.db"
 API_KEY_PATH = APPLICATION_DATA_PATH / ".dadata_api_key"
 TELEGRAM_SETTINGS_PATH = APPLICATION_DATA_PATH / ".telegram_settings"
+PROTOCOL_DRAFT_PATH = APPLICATION_DATA_PATH / ".protocol_draft.json"
 FEEDBACK_EMAIL = "sablin.artem@mail.ru"
 CLAIM_TEMPLATE_FIELDS = {
     "claim_date": "Дата формирования претензии",
@@ -473,6 +526,19 @@ def _format_claim_contract_sentence(
         )
         verb = "заключены договоры подряда"
     return f"{verb} {contract_list}".rstrip().rstrip(".")
+
+
+def _claim_selected_contract_date(selected_contracts):
+    contract_dates = [
+        parsed_date
+        for contract in selected_contracts
+        if (
+            parsed_date := _parse_claim_date(contract.get("date"))
+        ) is not None
+    ]
+    if not contract_dates:
+        return None
+    return max(contract_dates)
 
 
 def _parse_claim_date(value):
@@ -706,11 +772,7 @@ def _calculate_claim_absence_fine(
 ):
     if not absences:
         return ""
-    contract_date = (
-        _parse_claim_date(selected_contracts[0]["date"])
-        if len(selected_contracts) == 1
-        else None
-    )
+    contract_date = _claim_selected_contract_date(selected_contracts)
     rate = _claim_fine_rate(
         settings,
         contract_date,
@@ -720,11 +782,7 @@ def _calculate_claim_absence_fine(
 
 
 def _calculate_claim_absence_fine_rate(settings, selected_contracts):
-    contract_date = (
-        _parse_claim_date(selected_contracts[0]["date"])
-        if len(selected_contracts) == 1
-        else None
-    )
+    contract_date = _claim_selected_contract_date(selected_contracts)
     rate = _claim_fine_rate(
         settings,
         contract_date,
@@ -1607,7 +1665,11 @@ def _is_valid_inn(value):
 def _fetch_dadata_response(api_request):
     for attempt in range(3):
         try:
-            with request.urlopen(api_request, timeout=20) as response:
+            with request.urlopen(
+                api_request,
+                timeout=20,
+                context=_URL_SSL_CONTEXT,
+            ) as response:
                 return "success", json.loads(response.read().decode("utf-8"))
         except error.HTTPError as exception:
             return (
@@ -1631,12 +1693,8 @@ def _fetch_dadata_response(api_request):
 
 
 def _create_telegram_analytics_image(analytics):
-    font_path = Path("C:/Windows/Fonts/arial.ttf")
-    bold_font_path = Path("C:/Windows/Fonts/arialbd.ttf")
-    if not font_path.is_file():
-        raise OSError(f"Не найден шрифт для изображения: {font_path}")
-    if not bold_font_path.is_file():
-        raise OSError(f"Не найден шрифт для изображения: {bold_font_path}")
+    font_path = _windows_font_path("arial.ttf")
+    bold_font_path = _windows_font_path("arialbd.ttf")
 
     image_width = 1600
     margin = 48
@@ -1857,7 +1915,11 @@ def _telegram_api_request(bot_token, method, payload, content_type):
     )
     for attempt in range(3):
         try:
-            with request.urlopen(api_request, timeout=20) as response:
+            with request.urlopen(
+                api_request,
+                timeout=20,
+                context=_URL_SSL_CONTEXT,
+            ) as response:
                 response_body = response.read()
             break
         except error.HTTPError as exception:
@@ -2625,6 +2687,11 @@ class FieldNoteApp(tk.Tk):
         self._dismissed_warning_keys = set()
         self._protocol_preview_render_generation = 0
         self._protocol_analytics_render_generation = 0
+        self._protocol_draft_save_after = None
+        self._protocol_draft_restoring = False
+        self._protocol_draft_suppressed = False
+        self._protocol_draft_error_reported = False
+        self._protocol_current_step = "general"
         self._organization_lookup_in_progress = set()
         self._organization_warning_inn = None
         self._contractor_lookup_in_progress = set()
@@ -2650,10 +2717,31 @@ class FieldNoteApp(tk.Tk):
         self._configure_styles()
         self._init_database()
         self._build_layout()
+        self.after_idle(self._restore_protocol_draft)
         self.after(50, self._process_background_results)
         self.bind_all("<Control-KeyPress>", self._paste_from_keyboard)
         self.bind_all("<Control-KeyRelease>", lambda _event: None)
         self.bind_all("<Shift-KeyPress-Insert>", self._paste_from_keyboard)
+        self.bind_all(
+            "<KeyRelease>",
+            self._on_protocol_draft_activity,
+            add="+",
+        )
+        self.bind_all(
+            "<ButtonRelease-1>",
+            self._on_protocol_draft_activity,
+            add="+",
+        )
+        self.bind_all(
+            "<<ComboboxSelected>>",
+            self._on_protocol_draft_activity,
+            add="+",
+        )
+        self.bind_all(
+            "<<DateSelected>>",
+            self._on_protocol_draft_activity,
+            add="+",
+        )
         self.bind_all("<MouseWheel>", self._on_mousewheel)
         self.bind_all("<Button-4>", self._on_mousewheel)
         self.bind_all("<Button-5>", self._on_mousewheel)
@@ -2693,7 +2781,6 @@ class FieldNoteApp(tk.Tk):
             if callback:
                 callback()
                 return "break"
-            return None
         if keycode == 65 or key in ("a", "ф"):
             if self._select_all_focused_text(widget):
                 return "break"
@@ -2701,6 +2788,15 @@ class FieldNoteApp(tk.Tk):
             if self._copy_focused_text(widget):
                 return "break"
         return None
+
+    def _copy_selected_text(self, event):
+        widget = event.widget
+        if not widget.tag_ranges(tk.SEL):
+            return "break"
+        selected_text = widget.get(tk.SEL_FIRST, tk.SEL_LAST)
+        widget.clipboard_clear()
+        widget.clipboard_append(selected_text)
+        return "break"
 
     def _show_clipped_text_tooltip(self, event):
         widget = event.widget
@@ -3275,6 +3371,7 @@ class FieldNoteApp(tk.Tk):
     def _close_application(self):
         self._closing = True
         self._flush_pending_field_saves()
+        self._save_protocol_draft(force=True)
         icon_handle = self._transparent_window_icon
         self.destroy()
         if icon_handle:
@@ -3282,6 +3379,432 @@ class FieldNoteApp(tk.Tk):
             destroy_icon.argtypes = [ctypes.c_void_p]
             destroy_icon.restype = ctypes.c_int
             destroy_icon(icon_handle)
+
+    def _is_protocol_draft_widget(self, widget):
+        if not isinstance(widget, (tk.Misc, str)):
+            return False
+        try:
+            current = widget
+            while current is not None and current is not self:
+                if current in (
+                    self.protocol_step_one,
+                    self.protocol_step_basis_tasks,
+                    self.protocol_step_two,
+                    self.protocol_step_appendix,
+                    self.protocol_step_three,
+                    self.protocol_step_preview,
+                ):
+                    return True
+                current = getattr(current, "master", None)
+        except (tk.TclError, KeyError, AttributeError):
+            return False
+        return False
+
+    def _on_protocol_draft_activity(self, event):
+        if self._is_protocol_draft_widget(event.widget):
+            self._schedule_protocol_draft_save()
+
+    def _schedule_protocol_draft_save(self):
+        if (
+            self._protocol_draft_restoring
+            or self._protocol_draft_suppressed
+            or self.protocol_current_id is not None
+        ):
+            return
+        if self._protocol_draft_save_after is not None:
+            self.after_cancel(self._protocol_draft_save_after)
+        self._protocol_draft_save_after = self.after(
+            350,
+            self._save_protocol_draft,
+        )
+
+    def _protocol_draft_has_data(self, draft):
+        general = draft.get("general", {})
+        task_has_data = lambda task: any(
+            value
+            for key, value in task.items()
+            if key not in ("index", "all_contractors", "next_meeting")
+        )
+        return any(
+            (
+                general.get("protocol_number"),
+                general.get("protocol_date"),
+                general.get("next_meeting_date"),
+                general.get("manual_basis"),
+                general.get("previous_number"),
+                general.get("previous_date"),
+                draft.get("basis_snapshot"),
+                any(task_has_data(task) for task in draft.get("basis_tasks", [])),
+                any(
+                    task_has_data(task)
+                    for task in draft.get("current_tasks", [])
+                ),
+                any(
+                    task_has_data(task)
+                    for task in draft.get("appendix_tasks", [])
+                ),
+                draft.get("absent_organizations"),
+                draft.get("current_snapshot"),
+            )
+        )
+
+    def _serialize_protocol_draft(self):
+        basis_tasks = []
+        for row_data in self.protocol_basis_task_row_data:
+            if self.protocol_basis_task_manual_mode:
+                basis_tasks.append(
+                    self._serialize_protocol_manual_basis_task(row_data)
+                )
+            else:
+                task = dict(row_data["task"])
+                task["_entry_status"] = row_data["status_var"].get()
+                task["_entry_new_due_date"] = self._get_protocol_date_value(
+                    row_data["new_due_date_entry"]
+                )
+                task["_entry_next_meeting"] = (
+                    row_data["next_meeting_var"].get()
+                )
+                basis_tasks.append(task)
+
+        current_tasks = []
+        for row_data in self.protocol_rows:
+            current_tasks.append(
+                {
+                    "content": self._get_widget_value(
+                        row_data["content_entry"]
+                    ),
+                    "organization": row_data["organization_var"].get(),
+                    "responsible": row_data["responsible_var"].get(),
+                    "due_date": self._get_protocol_date_value(
+                        row_data["due_date_entry"]
+                    ),
+                    "contract": row_data["contract_var"].get(),
+                    "next_meeting": row_data["next_meeting_var"].get(),
+                }
+            )
+
+        appendix_tasks = []
+        for row_data in self.protocol_appendix_rows:
+            appendix_tasks.append(
+                {
+                    "content": self._get_widget_value(
+                        row_data["content_entry"]
+                    ),
+                    "all_contractors": (
+                        row_data["all_contractors_var"].get()
+                    ),
+                    "selected_contractors": sorted(
+                        row_data["selected_contractors"]
+                    ),
+                    "responsible_by_contractor": dict(
+                        row_data["responsible_by_contractor"]
+                    ),
+                }
+            )
+
+        return {
+            "version": 1,
+            "step": self._protocol_current_step,
+            "general": {
+                "protocol_number": self.protocol_number_entry.get(),
+                "protocol_date": self._get_protocol_date_value(
+                    self.protocol_date_entry
+                ),
+                "next_meeting_date": self._get_protocol_date_value(
+                    self.next_meeting_date_entry
+                ),
+                "meeting_hour": self.meeting_hour_var.get(),
+                "meeting_minute": self.meeting_minute_var.get(),
+                "today": self.protocol_today_var.get(),
+                "manual_basis": self.protocol_manual_basis_var.get(),
+                "previous_number": self.protocol_previous_number_entry.get(),
+                "previous_date": self._get_protocol_date_value(
+                    self.protocol_previous_date_entry
+                ),
+                "task_sort": self.protocol_task_sort_var.get(),
+            },
+            "basis_id": self.protocol_basis_id,
+            "basis_snapshot": self.protocol_basis_snapshot,
+            "basis_number": self.protocol_basis_number,
+            "basis_date": self.protocol_basis_date,
+            "basis_manual_mode": self.protocol_basis_task_manual_mode,
+            "basis_tasks": basis_tasks,
+            "current_tasks": current_tasks,
+            "appendix_tasks": appendix_tasks,
+            "absent_organizations": sorted(
+                self.protocol_absent_organizations
+            ),
+            "current_snapshot": (
+                self.protocol_current_snapshot
+                if self.protocol_current_id is None
+                else None
+            ),
+        }
+
+    def _save_protocol_draft(self, force=False):
+        if self._protocol_draft_save_after is not None:
+            self.after_cancel(self._protocol_draft_save_after)
+            self._protocol_draft_save_after = None
+        if (
+            self._protocol_draft_restoring
+            or self._protocol_draft_suppressed
+            or self.protocol_current_id is not None
+        ):
+            return
+        draft = self._serialize_protocol_draft()
+        if not self._protocol_draft_has_data(draft):
+            if PROTOCOL_DRAFT_PATH.exists():
+                try:
+                    PROTOCOL_DRAFT_PATH.unlink()
+                except OSError as error:
+                    messagebox.showerror(
+                        "Не удалось удалить черновик протокола",
+                        str(error),
+                        parent=self,
+                    )
+            return
+        temporary_path = PROTOCOL_DRAFT_PATH.with_name(
+            PROTOCOL_DRAFT_PATH.name + ".tmp"
+        )
+        try:
+            temporary_path.write_text(
+                json.dumps(draft, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            temporary_path.replace(PROTOCOL_DRAFT_PATH)
+            self._protocol_draft_error_reported = False
+        except (OSError, TypeError, ValueError) as error:
+            if force or not self._protocol_draft_error_reported:
+                messagebox.showerror(
+                    "Не удалось сохранить черновик протокола",
+                    str(error),
+                    parent=self,
+                )
+                self._protocol_draft_error_reported = True
+
+    def _restore_protocol_draft(self):
+        try:
+            draft_text = PROTOCOL_DRAFT_PATH.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            messagebox.showerror(
+                "Не удалось прочитать черновик протокола",
+                str(error),
+                parent=self,
+            )
+            return
+        try:
+            draft = json.loads(draft_text)
+        except (TypeError, ValueError) as error:
+            messagebox.showerror(
+                "Не удалось восстановить черновик протокола",
+                str(error),
+                parent=self,
+            )
+            return
+        if (
+            not isinstance(draft, dict)
+            or draft.get("version") != 1
+            or not isinstance(draft.get("general"), dict)
+        ):
+            messagebox.showerror(
+                "Не удалось восстановить черновик протокола",
+                "Файл черновика имеет неверный формат.",
+                parent=self,
+            )
+            return
+
+        self._protocol_draft_restoring = True
+        self._protocol_draft_suppressed = True
+        try:
+            self._clear_protocol_form(clear_draft=False)
+            general = draft["general"]
+            self.protocol_number_entry.configure(state="normal")
+            self.protocol_number_entry.delete(0, tk.END)
+            self.protocol_number_entry.insert(
+                0,
+                str(general.get("protocol_number") or ""),
+            )
+            self._restore_protocol_date_entry(
+                self.protocol_date_entry,
+                general.get("protocol_date"),
+            )
+            self._restore_protocol_date_entry(
+                self.next_meeting_date_entry,
+                general.get("next_meeting_date"),
+            )
+            self.meeting_hour_var.set(
+                str(general.get("meeting_hour") or "09")
+            )
+            self.meeting_minute_var.set(
+                str(general.get("meeting_minute") or "00")
+            )
+            self.protocol_today_var.set(bool(general.get("today")))
+            self.protocol_manual_basis_var.set(
+                bool(general.get("manual_basis"))
+            )
+            self.protocol_previous_number_entry.delete(0, tk.END)
+            self.protocol_previous_number_entry.insert(
+                0,
+                str(general.get("previous_number") or ""),
+            )
+            self._restore_protocol_date_entry(
+                self.protocol_previous_date_entry,
+                general.get("previous_date"),
+            )
+            if general.get("manual_basis"):
+                self.protocol_manual_basis_fields.grid()
+            else:
+                self.protocol_manual_basis_fields.grid_remove()
+
+            self.protocol_basis_id = draft.get("basis_id")
+            basis_snapshot = draft.get("basis_snapshot")
+            self.protocol_basis_snapshot = (
+                basis_snapshot if isinstance(basis_snapshot, dict) else None
+            )
+            self.protocol_basis_number = str(
+                draft.get("basis_number") or ""
+            )
+            self.protocol_basis_date = str(draft.get("basis_date") or "")
+            self.protocol_basis_task_manual_mode = bool(
+                draft.get("basis_manual_mode")
+            )
+            if self.protocol_basis_id is not None:
+                self.protocol_number_entry.configure(state="readonly")
+            if self.protocol_basis_snapshot is not None:
+                self.protocol_basis_label.configure(
+                    text=self._protocol_display_name(
+                        self.protocol_basis_number,
+                        self.protocol_basis_date,
+                    )
+                )
+                self.protocol_task_sort_var.set(
+                    str(
+                        general.get("task_sort")
+                        or "По алфавитному порядку"
+                    )
+                )
+                self.protocol_task_sort_frame.pack(side="right")
+            else:
+                self.protocol_basis_label.configure(text="")
+                self.protocol_task_sort_frame.pack_forget()
+
+            basis_tasks = draft.get("basis_tasks", [])
+            if isinstance(basis_tasks, list):
+                self._render_protocol_basis_tasks(
+                    tasks=basis_tasks,
+                    manual_mode=self.protocol_basis_task_manual_mode,
+                )
+
+            current_tasks = draft.get("current_tasks", [])
+            for row_data in self.protocol_rows:
+                row_data["frame"].destroy()
+            self.protocol_rows.clear()
+            if isinstance(current_tasks, list):
+                for task in current_tasks:
+                    if not isinstance(task, dict):
+                        continue
+                    self._add_protocol_row()
+                    row_data = self.protocol_rows[-1]
+                    row_data["content_entry"].insert(
+                        "1.0",
+                        str(task.get("content") or ""),
+                    )
+                    row_data["organization_var"].set(
+                        str(task.get("organization") or "")
+                    )
+                    self._protocol_organization_changed(
+                        row_data,
+                        preserve_selection=True,
+                    )
+                    row_data["responsible_var"].set(
+                        str(task.get("responsible") or "")
+                    )
+                    row_data["contract_var"].set(
+                        str(task.get("contract") or "")
+                    )
+                    self._restore_protocol_date_entry(
+                        row_data["due_date_entry"],
+                        task.get("due_date"),
+                    )
+                    row_data["next_meeting_var"].set(
+                        bool(task.get("next_meeting"))
+                    )
+            if not self.protocol_rows:
+                self._add_protocol_row()
+
+            appendix_tasks = draft.get("appendix_tasks", [])
+            for row_data in self.protocol_appendix_rows:
+                row_data["frame"].destroy()
+            self.protocol_appendix_rows.clear()
+            if isinstance(appendix_tasks, list):
+                for task in appendix_tasks:
+                    if not isinstance(task, dict):
+                        continue
+                    self._add_protocol_appendix_row()
+                    row_data = self.protocol_appendix_rows[-1]
+                    row_data["content_entry"].insert(
+                        "1.0",
+                        str(task.get("content") or ""),
+                    )
+                    row_data["all_contractors_var"].set(
+                        bool(task.get("all_contractors"))
+                    )
+                    selected = task.get("selected_contractors", [])
+                    row_data["selected_contractors"] = (
+                        set(selected)
+                        if isinstance(selected, list)
+                        else set()
+                    )
+                    responsible = task.get(
+                        "responsible_by_contractor",
+                        {},
+                    )
+                    row_data["responsible_by_contractor"] = (
+                        {
+                            str(name): str(value)
+                            for name, value in responsible.items()
+                        }
+                        if isinstance(responsible, dict)
+                        else {}
+                    )
+                    self._update_protocol_appendix_contractor_label(
+                        row_data
+                    )
+            if not self.protocol_appendix_rows:
+                self._add_protocol_appendix_row()
+
+            absent = draft.get("absent_organizations", [])
+            self.protocol_absent_organizations = (
+                set(absent) if isinstance(absent, list) else set()
+            )
+            self._render_protocol_attendance()
+
+            current_snapshot = draft.get("current_snapshot")
+            if isinstance(current_snapshot, dict):
+                self.protocol_current_snapshot = current_snapshot
+                self._render_protocol_snapshot(current_snapshot)
+            else:
+                self.protocol_current_snapshot = None
+
+            step = str(draft.get("step") or "general")
+            if step == "preview" and self.protocol_current_snapshot:
+                self._show_protocol_preview_page(is_saved=False)
+            else:
+                self._show_protocol_step(step)
+        finally:
+            self._protocol_draft_restoring = False
+            self._protocol_draft_suppressed = False
+
+    @staticmethod
+    def _restore_protocol_date_entry(entry, value):
+        entry.delete(0, tk.END)
+        if value:
+            entry.insert(0, str(value).replace(".", "/"))
+            entry.configure(foreground=COLORS["text"])
+        else:
+            FieldNoteApp._restore_protocol_date_placeholder(entry)
 
     def _init_database(self):
         with sqlite3.connect(DB_PATH) as connection:
@@ -9135,18 +9658,48 @@ class FieldNoteApp(tk.Tk):
                         )
                     label = None
                 else:
-                    label = tk.Label(
-                        cell,
-                        text=value,
-                        background=COLORS["surface"],
-                        foreground=COLORS["text"],
-                        font=("Segoe UI", 9),
-                        justify="left" if column in (1, 2) else "center",
-                        anchor="w" if column in (1, 2) else "center",
-                        wraplength=initial_wraplengths[column],
-                        padx=8,
-                        pady=8,
-                    )
+                    if column == 1:
+                        label = tk.Text(
+                            cell,
+                            height=2,
+                            wrap=tk.WORD,
+                            background=COLORS["surface"],
+                            foreground=COLORS["text"],
+                            selectbackground=COLORS["accent"],
+                            selectforeground="#0B1220",
+                            font=("Segoe UI", 9),
+                            relief="flat",
+                            borderwidth=0,
+                            padx=8,
+                            pady=8,
+                            cursor="xterm",
+                            exportselection=True,
+                        )
+                        label.insert("1.0", value)
+                        label.configure(state="disabled")
+                        label.bind(
+                            "<Control-c>",
+                            self._copy_selected_text,
+                            add="+",
+                        )
+                        label.bind(
+                            "<Control-C>",
+                            self._copy_selected_text,
+                            add="+",
+                        )
+                    else:
+                        label = tk.Label(
+                            cell,
+                            text=value,
+                            background=COLORS["surface"],
+                            foreground=COLORS["text"],
+                            font=("Segoe UI", 9),
+                            justify="left" if column == 2 else "center",
+                            anchor="w" if column == 2 else "center",
+                            wraplength=initial_wraplengths[column],
+                            padx=8,
+                            pady=8,
+                        )
                     label.pack(
                         fill="both",
                         expand=True,
@@ -9473,7 +10026,10 @@ class FieldNoteApp(tk.Tk):
                     sticky="ns",
                 )
                 self.protocol_basis_task_header.grid_configure(
-                    padx=(0, 12)
+                    padx=(
+                        0,
+                        self.protocol_basis_task_scrollbar.winfo_reqwidth(),
+                    )
                 )
             else:
                 self.protocol_basis_task_scrollbar.grid_remove()
@@ -9590,6 +10146,7 @@ class FieldNoteApp(tk.Tk):
         return steps
 
     def _show_protocol_step(self, step_name):
+        self._protocol_current_step = step_name
         steps = self._get_protocol_steps()
         selected_step = next(
             (
@@ -9629,6 +10186,7 @@ class FieldNoteApp(tk.Tk):
                 else "Вернуться к общим данным"
             )
         )
+        self._schedule_protocol_draft_save()
 
     def _show_protocol_preview(self):
         self._flush_pending_field_saves()
@@ -10313,7 +10871,11 @@ class FieldNoteApp(tk.Tk):
                 ),
             )
 
-    def _clear_protocol_form(self):
+    def _clear_protocol_form(self, clear_draft=True):
+        self._protocol_draft_suppressed = True
+        if self._protocol_draft_save_after is not None:
+            self.after_cancel(self._protocol_draft_save_after)
+            self._protocol_draft_save_after = None
         self.protocol_number_entry.configure(state="normal")
         self.protocol_number_entry.delete(0, tk.END)
         self.protocol_basis_id = None
@@ -10356,6 +10918,18 @@ class FieldNoteApp(tk.Tk):
         self.protocol_absent_organizations.clear()
         self._render_protocol_attendance()
         self._show_protocol_step("general")
+        if clear_draft:
+            try:
+                PROTOCOL_DRAFT_PATH.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                messagebox.showerror(
+                    "Не удалось удалить черновик протокола",
+                    str(error),
+                    parent=self,
+                )
+        self._protocol_draft_suppressed = False
 
     def _get_protocol_acknowledgments(self, tasks):
         people_by_organization = {}
@@ -11017,10 +11591,7 @@ class FieldNoteApp(tk.Tk):
         font = (
             ("Times New Roman", 9, "bold")
             if is_header
-            else (
-                "Times New Roman",
-                9 if column == 2 else 10,
-            )
+            else ("Times New Roman", 10)
         )
         if justify == "fill":
             cell = tk.Frame(
@@ -12452,6 +13023,9 @@ class FieldNoteApp(tk.Tk):
             combined_snapshot["analytics_basis_tasks"] = (
                 _deduplicate_analytics_basis_tasks(selected_protocols)
             )
+            combined_snapshot["analytics_protocol_statistics"] = (
+                _analytics_protocol_completion_statistics(selected_protocols)
+            )
         else:
             combined_snapshot["analytics_basis_tasks"] = (
                 combined_snapshot["basis_tasks"]
@@ -12843,6 +13417,19 @@ class FieldNoteApp(tk.Tk):
                 ),
                 analytics["task_rows"],
             )
+        if "analytics_protocol_statistics" in snapshot:
+            protocol_statistics = snapshot["analytics_protocol_statistics"]
+            self._add_protocol_analytics_table(
+                "Статистика процента выполнения задач по протоколам",
+                (
+                    ("№ протокола", 100),
+                    ("Дата", 100),
+                    ("Всего задач", 100),
+                    ("Выполнено", 100),
+                    ("Процент выполнения", 150),
+                ),
+                protocol_statistics,
+            )
         self.protocol_analytics_canvas.configure(
             scrollregion=self.protocol_analytics_canvas.bbox("all")
         )
@@ -12981,7 +13568,7 @@ class FieldNoteApp(tk.Tk):
             for index, (label, count) in enumerate(rows)
             if count > 0
         ]
-        chart_height = max(220, 44 + 48 * len(active_rows))
+        chart_height = max(220, 34 + 42 * len(active_rows))
         canvas.configure(height=chart_height)
         total = sum(max(count, 0) for _, count in rows)
         if not total:
@@ -13044,7 +13631,7 @@ class FieldNoteApp(tk.Tk):
                     width=2,
                 )
             start_angle += extent
-            legend_y = 36 + legend_index * 48
+            legend_y = 24 + legend_index * 42
             legend_index += 1
             canvas.create_rectangle(
                 legend_x,
@@ -13056,7 +13643,7 @@ class FieldNoteApp(tk.Tk):
             )
             canvas.create_text(
                 legend_x + 20,
-                legend_y - 8,
+                legend_y - 6,
                 text=label.replace(
                     "Строительно-монтажные",
                     "Строительно-\nмонтажные",
@@ -13071,7 +13658,7 @@ class FieldNoteApp(tk.Tk):
             )
             canvas.create_text(
                 legend_x + 20,
-                legend_y + 30,
+                legend_y + 13,
                 text=f"{count} задач · {count / total:.0%}",
                 fill=COLORS["muted"],
                 font=("Segoe UI", 8),
@@ -14712,6 +15299,12 @@ class FieldNoteApp(tk.Tk):
             calendar_canvas,
             background=COLORS["surface"],
         )
+        for column in range(7):
+            calendar_grid.columnconfigure(
+                column,
+                weight=1,
+                uniform="fieldnote_calendar",
+            )
         calendar_window = calendar_canvas.create_window(
             (0, 0),
             window=calendar_grid,
@@ -14790,6 +15383,11 @@ class FieldNoteApp(tk.Tk):
 
         weekdays = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
         for column, weekday in enumerate(weekdays):
+            content.columnconfigure(
+                column,
+                weight=1,
+                uniform="fieldnote_calendar",
+            )
             tk.Label(
                 content,
                 text=weekday,
@@ -14875,6 +15473,7 @@ class FieldNoteApp(tk.Tk):
                         column=column,
                         padx=2,
                         pady=1,
+                        sticky="nsew",
                     )
                     for sequence in (
                         "<MouseWheel>",
@@ -15661,12 +16260,8 @@ class FieldNoteApp(tk.Tk):
 
     @staticmethod
     def _create_contractors_pdf(records):
-        font_path = Path("C:/Windows/Fonts/arial.ttf")
-        if not font_path.is_file():
-            raise OSError(f"Не найден шрифт для PDF: {font_path}")
-        bold_font_path = Path("C:/Windows/Fonts/arialbd.ttf")
-        if not bold_font_path.is_file():
-            raise OSError(f"Не найден шрифт для PDF: {bold_font_path}")
+        font_path = _windows_font_path("arial.ttf")
+        bold_font_path = _windows_font_path("arialbd.ttf")
         font_name = "FieldNoteArial"
         bold_font_name = "FieldNoteArialBold"
         if font_name not in pdfmetrics.getRegisteredFontNames():
@@ -16514,12 +17109,8 @@ class FieldNoteApp(tk.Tk):
 
     @staticmethod
     def _create_protocol_pdf(snapshot):
-        font_path = Path("C:/Windows/Fonts/times.ttf")
-        if not font_path.is_file():
-            raise OSError(f"Не найден шрифт для PDF: {font_path}")
-        bold_font_path = Path("C:/Windows/Fonts/timesbd.ttf")
-        if not bold_font_path.is_file():
-            raise OSError(f"Не найден шрифт для PDF: {bold_font_path}")
+        font_path = _windows_font_path("times.ttf")
+        bold_font_path = _windows_font_path("timesbd.ttf")
         font_name = "FieldNoteTimes"
         bold_font_name = "FieldNoteTimesBold"
         if font_name not in pdfmetrics.getRegisteredFontNames():
@@ -16763,8 +17354,8 @@ class FieldNoteApp(tk.Tk):
         responsibility_style = ParagraphStyle(
             "ProtocolExportResponsibility",
             parent=centered_style,
-            fontSize=9,
-            leading=10,
+            fontSize=10,
+            leading=12,
             spaceAfter=0,
         )
 
@@ -17026,12 +17617,8 @@ class FieldNoteApp(tk.Tk):
         report_title=None,
         report_subtitle="",
     ):
-        font_path = Path("C:/Windows/Fonts/arial.ttf")
-        bold_font_path = Path("C:/Windows/Fonts/arialbd.ttf")
-        if not font_path.is_file():
-            raise OSError(f"Не найден шрифт для PDF: {font_path}")
-        if not bold_font_path.is_file():
-            raise OSError(f"Не найден шрифт для PDF: {bold_font_path}")
+        font_path = _windows_font_path("arial.ttf")
+        bold_font_path = _windows_font_path("arialbd.ttf")
         font_name = "FieldNoteAnalyticsArial"
         bold_font_name = "FieldNoteAnalyticsArialBold"
         if font_name not in pdfmetrics.getRegisteredFontNames():
@@ -17265,7 +17852,7 @@ class FieldNoteApp(tk.Tk):
                 for label, count in rows
                 if count > 0
             ]
-            height = max(height, 54 + 48 * len(active_rows))
+            height = max(height, 34 + 42 * len(active_rows))
             drawing = Drawing(drawing_width, height)
             chart_background(drawing)
             total = sum(count for _, count in active_rows)
@@ -17342,11 +17929,14 @@ class FieldNoteApp(tk.Tk):
                         else (str(label),)
                     )
                 )
-                y = height - 31 - index * 48
+                label_y, count_y = _analytics_pie_legend_positions(
+                    height,
+                    index,
+                )
                 drawing.add(
                     Rect(
                         legend_x,
-                        y - 2,
+                        label_y - 4,
                         8,
                         8,
                         fillColor=fill_color,
@@ -17357,7 +17947,7 @@ class FieldNoteApp(tk.Tk):
                     drawing.add(
                         String(
                             legend_x + 13,
-                            y - line_index * 9,
+                            label_y - line_index * 9,
                             line,
                             fontName=font_name,
                             fontSize=7,
@@ -17367,7 +17957,7 @@ class FieldNoteApp(tk.Tk):
                 drawing.add(
                     String(
                         legend_x + 13,
-                        y - len(label_lines) * 9 - 5,
+                        count_y,
                         f"{count} задач · {count / total:.0%}",
                         fontName=font_name,
                         fontSize=7,
@@ -17587,6 +18177,20 @@ class FieldNoteApp(tk.Tk):
                 ),
                 analytics["task_rows"],
                 (35, 270, 135, 95, 105, 95, 75, 180, 125),
+            )
+        if "analytics_protocol_statistics" in snapshot:
+            protocol_statistics = snapshot["analytics_protocol_statistics"]
+            append_table(
+                "Статистика процента выполнения задач по протоколам",
+                (
+                    "№ протокола",
+                    "Дата",
+                    "Всего задач",
+                    "Выполнено",
+                    "Процент выполнения",
+                ),
+                protocol_statistics,
+                (100, 100, 100, 100, 130),
             )
 
         def draw_page_number(canvas, _document):
