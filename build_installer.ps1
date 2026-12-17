@@ -68,15 +68,9 @@ Invoke-NativeWithTimeout `
     -StageName "Установка зависимостей сборки" `
     -TimeoutSeconds 600 `
     -LogPrefix "pip"
-Invoke-NativeWithTimeout `
-    -FilePath $venvPython `
-    -ArgumentList @(
-        "-c",
-        "from PIL import Image, ImageDraw, ImageFont; from pathlib import Path; p=Path('assets'); p.mkdir(exist_ok=True); s=256; image=Image.new('RGBA',(s,s),(0,0,0,0)); d=ImageDraw.Draw(image); d.rounded_rectangle((8,8,248,248),radius=52,fill='#111827',outline='#7C9CF5',width=10); font=ImageFont.truetype('segoeui.ttf',104); box=d.textbbox((0,0),'FN',font=font); d.text(((s-(box[2]-box[0]))/2,(s-(box[3]-box[1]))/2-box[1]),'FN',font=font,fill='#F8FAFC'); image.save(p/'app.ico',format='ICO',sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
-    ) `
-    -StageName "Подготовка значка" `
-    -TimeoutSeconds 120 `
-    -LogPrefix "icon"
+if (-not (Test-Path (Join-Path $projectRoot "assets\app.ico"))) {
+    throw "Application icon is missing: assets\app.ico"
+}
 if (Test-Path (Join-Path $projectRoot "fieldnote.db")) {
     Invoke-NativeWithTimeout `
         -FilePath $venvPython `
