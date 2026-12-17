@@ -13,7 +13,7 @@ a = Analysis(
     datas=[
         ("fieldnote-template.db", "."),
         ("assets/app.ico", "assets"),
-        ("LICENSE.txt", "."),
+        ("LICENSE", "."),
     ],
     hiddenimports=hidden_imports,
     hookspath=[],

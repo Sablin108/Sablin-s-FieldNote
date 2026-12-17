@@ -6,12 +6,80 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import tkinter as tk
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import app
 
 
 class IntegrationConnectionRegressionTests(unittest.TestCase):
+    def test_windows_ssl_context_uses_system_certificate_store(self):
+        fake_truststore = SimpleNamespace(inject_into_ssl=lambda: None)
+        fake_context = SimpleNamespace()
+
+        with patch.object(app.sys, "platform", "win32"), patch.object(
+            app,
+            "truststore",
+            fake_truststore,
+        ), patch.object(
+            app.ssl,
+            "create_default_context",
+            return_value=fake_context,
+        ) as create_context:
+            context = app._create_url_ssl_context()
+
+        self.assertIs(context, fake_context)
+        create_context.assert_called_once_with()
+
+    def test_ssl_context_falls_back_to_certifi(self):
+        fake_context = SimpleNamespace(load_verify_locations=Mock())
+
+        with patch.object(app.sys, "platform", "linux"), patch.object(
+            app,
+            "truststore",
+            None,
+        ), patch.object(
+            app.ssl,
+            "create_default_context",
+            return_value=fake_context,
+        ):
+            context = app._create_url_ssl_context()
+
+        self.assertIs(context, fake_context)
+        fake_context.load_verify_locations.assert_called_once_with(
+            cafile=app.certifi.where()
+        )
+
+    def test_windows_ssl_context_without_truststore_uses_system_defaults(self):
+        fake_context = SimpleNamespace()
+
+        with patch.object(app.sys, "platform", "win32"), patch.object(
+            app,
+            "truststore",
+            None,
+        ), patch.object(
+            app.ssl,
+            "create_default_context",
+            return_value=fake_context,
+        ) as create_context:
+            context = app._create_url_ssl_context()
+
+        self.assertIs(context, fake_context)
+        create_context.assert_called_once_with()
+
+    def test_director_full_name_is_formatted_in_dative_with_initials(self):
+        self.assertEqual(
+            app._format_claim_director_full_name_dative(
+                "Иванов Иван Иванович"
+            ),
+            "Иванову И.И.",
+        )
+        self.assertEqual(
+            app._format_claim_director_full_name_dative(
+                "Иванова Анна Ивановна"
+            ),
+            "Ивановой А.И.",
+        )
+
     def test_dadata_connection_error_includes_underlying_reason(self):
         with patch.object(
             app.request,
@@ -23,6 +91,30 @@ class IntegrationConnectionRegressionTests(unittest.TestCase):
         self.assertEqual(status, "request_error")
         self.assertIn("certificate verify failed", message)
         self.assertIn("прокси и брандмауэра", message)
+
+    def test_dns_connection_error_has_specific_guidance(self):
+        message = app._connection_error_message(
+            "Dadata",
+            app.error.URLError("[Errno 11001] getaddrinfo failed"),
+        )
+
+        self.assertIn("не удалось определить адрес сервера через DNS", message)
+        self.assertIn("DNS-настройки Windows", message)
+        self.assertIn("Kaspersky", message)
+        self.assertIn("suggestions.dadata.ru", message)
+        self.assertIn("api.telegram.org", message)
+        self.assertIn("11001", message)
+
+    def test_timeout_connection_error_has_network_filter_guidance(self):
+        message = app._connection_error_message(
+            "Telegram",
+            TimeoutError("timed out"),
+        )
+
+        self.assertIn("истекло время ожидания", message)
+        self.assertIn("Kaspersky", message)
+        self.assertIn("VPN", message)
+        self.assertIn("прокси", message)
 
     def test_telegram_connection_error_redacts_bot_token(self):
         bot_token = "123456:secret-token"
@@ -270,7 +362,8 @@ class ClaimRegressionTests(unittest.TestCase):
                         inn TEXT,
                         email TEXT,
                         legal_address TEXT,
-                        director_position TEXT
+                        director_position TEXT,
+                        director_full_name TEXT
                     )
                     """
                 )
@@ -278,9 +371,9 @@ class ClaimRegressionTests(unittest.TestCase):
                     """
                     INSERT INTO contractors (
                         organization_name, inn, email, legal_address,
-                        director_position
+                        director_position, director_full_name
                     )
-                    VALUES (?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         "Подрядчик А",
@@ -288,12 +381,16 @@ class ClaimRegressionTests(unittest.TestCase):
                         "a@example.test",
                         "Адрес",
                         "Директор",
+                        "Иванов Иван Иванович",
                     ),
                 )
                 connection.commit()
 
             template = app.Document()
             template.add_paragraph("{{contractor_name}}")
+            template.add_paragraph(
+                "{{contractor_director_full_name_dative}}"
+            )
             template.add_paragraph("{{protocol_numbers}}")
             template.add_paragraph("{{absence_details}}")
             template.save(template_path)
@@ -312,6 +409,7 @@ class ClaimRegressionTests(unittest.TestCase):
             paragraph.text for paragraph in document.paragraphs
         )
         self.assertIn("Подрядчик А", rendered_text)
+        self.assertIn("Иванову И.И.", rendered_text)
         self.assertIn("№10", rendered_text)
         self.assertIn("подрядчик отсутствовал", rendered_text)
 

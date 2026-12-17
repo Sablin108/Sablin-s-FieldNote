@@ -21,12 +21,18 @@ import shutil
 import sys
 import zipfile
 import ssl
+import socket
+import time
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 
 from PIL import Image, ImageDraw, ImageFont
 import certifi
+try:
+    import truststore
+except ImportError:
+    truststore = None
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Pt
@@ -90,9 +96,39 @@ def _windows_font_path(filename):
     raise OSError(f"Не найден системный шрифт: {font_path}")
 
 
-_URL_SSL_CONTEXT = ssl.create_default_context()
-_URL_SSL_CONTEXT.load_verify_locations(cafile=certifi.where())
+def _create_url_ssl_context():
+    if sys.platform == "win32" and truststore is not None:
+        truststore.inject_into_ssl()
+        return ssl.create_default_context()
 
+    if sys.platform == "win32":
+        return ssl.create_default_context()
+
+    ssl_context = ssl.create_default_context()
+    ssl_context.load_verify_locations(cafile=certifi.where())
+    return ssl_context
+
+
+_URL_SSL_CONTEXT = _create_url_ssl_context()
+
+
+def _is_dns_connection_error(exception):
+    reason = exception.reason if isinstance(exception, error.URLError) else exception
+    details = str(reason).strip().casefold()
+    return (
+        isinstance(reason, socket.gaierror)
+        or "getaddrinfo failed" in details
+        or "[errno 11001]" in details
+        or "name or service not known" in details
+    )
+
+
+def _urlopen_with_dns_fallback(api_request, timeout=20):
+    return request.urlopen(
+        api_request,
+        timeout=timeout,
+        context=_URL_SSL_CONTEXT,
+    )
 
 def _is_valid_date_input(value):
     if value == CONTRACT_DATE_PLACEHOLDER:
@@ -355,33 +391,27 @@ LICENSE_ACCEPTANCE_PATH = Path(
         str(Path.home() / "AppData" / "Local"),
     )
 ) / f"Sablin's FieldNote.license-accepted-{APP_VERSION}"
-LICENSE_TEXT = """УСЛОВИЯ ИСПОЛЬЗОВАНИЯ ПРОГРАММЫ «SABLIN'S FIELDNOTE»
+LICENSE_TEXT = """MIT License
 
-Автор (Правообладатель): Саблин Артем Эрикович, 2026 г.
+Copyright (c) 2026 Саблин Артем Эрикович
 
-1. Предоставление прав
-Автор безвозмездно предоставляет Пользователю право на установку и использование программы «Sablin's FieldNote» на персональных компьютерах для автоматизации подготовки протоколов совещаний, ведения справочников и аналитики.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-Пользователь вправе передавать дистрибутив программы коллегам и партнёрам при условии сохранения настоящего соглашения. Запрещается продавать программу, сдавать её в аренду, декомпилировать или выдавать себя за её автора.
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-2. Обработка, хранение и передача данных
-База данных (fieldnote.db) и сформированные документы хранятся локально на компьютере Пользователя и не передаются Автору. Ключи API и токены шифруются средствами Windows DPAPI и доступны только в рамках текущей учётной записи Windows.
-
-При настройке Пользователем интеграций программа передаёт данные во внешние сервисы по реквизитам Пользователя:
-— в сервис DaData (запросы по ИНН для заполнения справочника контрагентов);
-— в мессенджер Telegram (отправка сводок по видам работ и изображений с аналитикой в указанный чат).
-
-Пользователь самостоятельно несёт ответственность за безопасность своей учётной записи Windows, сохранность ключей и токенов, корректность указанного ID чата Telegram, регулярное создание резервных копий базы данных, а также за соблюдение режима коммерческой тайны и законодательства о персональных данных.
-
-3. Отказ от гарантий и ограничение ответственности
-Программа предоставляется на условиях «КАК ЕСТЬ» (AS IS). Автор не гарантирует бесперебойную работу программы или её полное соответствие регламентам документооборота конкретной организации.
-
-Расчёты возможных штрафов в разделе «Аналитика» и тексты документов, сформированные в разделе «Претензии», носят исключительно справочный и вспомогательный характер. Пользователь обязан самостоятельно проверять корректность протоколов, реквизитов, дат, расчётов неустоек и юридических оснований перед подписанием документов или направлением претензий контрагентам.
-
-Автор не несёт ответственности за любые убытки, упущенную выгоду, срыв сроков работ, потерю данных при импорте резервных копий или судебные споры, возникшие при использовании программы.
-
-4. Поддержка и безопасность файлов
-Программа распространяется без обязательств Автора по технической поддержке, доработке и выпуску обновлений. В связи с отсутствием коммерческой цифровой подписи антивирусные системы могут проверять или блокировать установщик и исполняемые файлы; решение об их запуске Пользователь принимает самостоятельно."""
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE."""
 CLAIM_TEMPLATE_FIELDS = {
     "claim_date": "Дата формирования претензии",
     "organization_name": "Полное наименование нашей организации",
@@ -397,6 +427,9 @@ CLAIM_TEMPLATE_FIELDS = {
     "contractor_email": "Email подрядчика",
     "contractor_director_position_dative": (
         "Должность руководителя подрядчика в дательном падеже"
+    ),
+    "contractor_director_full_name_dative": (
+        "ФИО руководителя подрядчика в дательном падеже (Иванову И.И.)"
     ),
     "contract_sentence": "Фраза о выбранном договоре или договорах",
     "claim_fine_amount": "Сумма штрафа за невыполненные поручения",
@@ -479,6 +512,113 @@ def _format_claim_address(value):
     if not abbreviated_address:
         text = _capitalize_first_letter(text)
     return text
+
+
+def _format_claim_director_full_name_dative(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+
+    compact = re.sub(r"\s+", " ", text)
+    compact = re.sub(r"[,]", " ", compact)
+    compact = re.sub(r"\.+", ".", compact)
+    parts = compact.strip().split()
+    if not parts:
+        return ""
+
+    lower_parts = [re.sub(r"[^\wА-Яа-яЁё]", "", part).casefold()
+                   for part in parts]
+
+    if len(parts) >= 3:
+        surname = parts[0]
+        given_name = parts[1]
+        patronymic = parts[2]
+    elif len(parts) == 2:
+        if re.fullmatch(r"[А-Яа-яЁё]\.?", parts[0]):
+            surname = parts[1].strip(".")
+            given_name = ""
+            patronymic = ""
+        elif re.fullmatch(r"[А-Яа-яЁё]\.?[А-Яа-яЁё]*\.?", parts[1]):
+            surname = parts[0]
+            given_name = parts[1]
+            patronymic = ""
+        else:
+            surname = parts[0]
+            given_name = parts[1]
+            patronymic = ""
+    else:
+        surname = parts[0]
+        given_name = ""
+        patronymic = ""
+
+    given_initial = ""
+    patronymic_initial = ""
+    if given_name:
+        given_initial = re.sub(r"[^А-Яа-яЁё]", "", given_name)[:1].upper()
+    if patronymic:
+        patronymic_initial = re.sub(
+            r"[^А-Яа-яЁё]",
+            "",
+            patronymic,
+        )[:1].upper()
+
+    if not given_initial and len(parts) >= 2:
+        for part in parts[1:]:
+            letters = re.findall(r"[А-Яа-яЁё]", part)
+            if letters:
+                if not given_initial:
+                    given_initial = letters[0].upper()
+                elif not patronymic_initial:
+                    patronymic_initial = letters[0].upper()
+
+    is_female = bool(
+        patronymic and patronymic.casefold().endswith(("на", "вна"))
+    ) or surname.casefold().endswith(
+        ("ова", "ева", "ёва", "ина", "ына", "ая", "яя", "ская", "цкая")
+    )
+
+    surname_lower = surname.casefold()
+    if is_female:
+        if surname_lower.endswith(("ова", "ева", "ёва", "ина", "ына")):
+            dative_surname = surname[:-1] + "ой"
+        elif surname_lower.endswith(("ая", "яя")):
+            dative_surname = surname[:-2] + (
+                "ой" if surname_lower.endswith("ая") else "ей"
+            )
+        elif surname_lower.endswith(("ская", "цкая")):
+            dative_surname = surname[:-1] + "ой"
+        elif surname_lower.endswith("а"):
+            dative_surname = surname[:-1] + "ой"
+        elif surname_lower.endswith("я"):
+            dative_surname = surname[:-1] + "ой"
+        elif surname_lower.endswith("ь"):
+            dative_surname = surname + "и"
+        else:
+            dative_surname = surname + "ой"
+    else:
+        if surname_lower.endswith(("ов", "ев", "ёв", "ин", "ын")):
+            dative_surname = surname + "у"
+        elif surname_lower.endswith("ий"):
+            dative_surname = surname[:-2] + "ому"
+        elif surname_lower.endswith("ый"):
+            dative_surname = surname[:-2] + "ому"
+        elif surname_lower.endswith("ой"):
+            dative_surname = surname[:-2] + "ому"
+        elif surname_lower.endswith("ь"):
+            dative_surname = surname[:-1] + "ю"
+        elif surname_lower.endswith("й"):
+            dative_surname = surname[:-1] + "ю"
+        elif surname_lower.endswith(("ых", "их")):
+            dative_surname = surname[:-1] + "м"
+        else:
+            dative_surname = surname + "у"
+
+    dative_surname = _capitalize_first_letter(dative_surname)
+    if given_initial and patronymic_initial:
+        return f"{dative_surname} {given_initial}.{patronymic_initial}."
+    if given_initial:
+        return f"{dative_surname} {given_initial}."
+    return dative_surname
 
 
 def _format_claim_director_position_dative(value):
@@ -1482,16 +1622,35 @@ def _build_contractor_claim_document(
                 """
             ).fetchall()
         )
-        contractor = connection.execute(
-            """
-            SELECT inn, email, legal_address, director_position
-            FROM contractors
-            WHERE organization_name = ?
-            ORDER BY id
-            LIMIT 1
-            """,
-            (contractor_name,),
-        ).fetchone()
+        contractor_columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(contractors)"
+            )
+        }
+        if "director_full_name" in contractor_columns:
+            contractor = connection.execute(
+                """
+                SELECT inn, email, legal_address, director_position,
+                       director_full_name
+                FROM contractors
+                WHERE organization_name = ?
+                ORDER BY id
+                LIMIT 1
+                """,
+                (contractor_name,),
+            ).fetchone()
+        else:
+            contractor = connection.execute(
+                """
+                SELECT inn, email, legal_address, director_position
+                FROM contractors
+                WHERE organization_name = ?
+                ORDER BY id
+                LIMIT 1
+                """,
+                (contractor_name,),
+            ).fetchone()
 
     protocols_text = [
         f'№{protocol["number"] or "—"}'
@@ -1532,6 +1691,14 @@ def _build_contractor_claim_document(
         if absences
         else ""
     )
+    director_full_name = (
+        contractor[4]
+        if contractor and len(contractor) > 4
+        else ""
+    )
+    director_full_name_dative = _format_claim_director_full_name_dative(
+        director_full_name
+    )
     values = {
         "claim_date": datetime.now().strftime("%d.%m.%Y"),
         "organization_name": _format_claim_organization_name(
@@ -1559,6 +1726,7 @@ def _build_contractor_claim_document(
             if contractor
             else ""
         ),
+        "contractor_director_full_name_dative": director_full_name_dative,
         "contract_sentence": _format_claim_contract_sentence(
             selected_contracts,
         ),
@@ -2104,10 +2272,9 @@ def _is_valid_inn(value):
 def _fetch_dadata_response(api_request):
     for attempt in range(3):
         try:
-            with request.urlopen(
+            with _urlopen_with_dns_fallback(
                 api_request,
                 timeout=20,
-                context=_URL_SSL_CONTEXT,
             ) as response:
                 return "success", json.loads(response.read().decode("utf-8"))
         except error.HTTPError as exception:
@@ -2123,6 +2290,7 @@ def _fetch_dadata_response(api_request):
             ValueError,
         ) as exception:
             if attempt < 2:
+                time.sleep(attempt + 1)
                 continue
             return (
                 "request_error",
@@ -2142,9 +2310,41 @@ def _connection_error_message(service, exception, secret=""):
     if not details:
         details = type(reason).__name__
     details = details[:300]
+    timeout_failure = (
+        isinstance(reason, TimeoutError)
+        or isinstance(reason, socket.timeout)
+        or "timed out" in details.casefold()
+        or "timeout" in details.casefold()
+    )
+    dns_failure = (
+        isinstance(reason, socket.gaierror)
+        or "getaddrinfo failed" in details.casefold()
+        or "11001" in details
+    )
+    if timeout_failure:
+        return (
+            f"Не удалось подключиться к {service}: истекло время ожидания "
+            "ответа сервера. Проверьте Kaspersky или другой сетевой фильтр, "
+            "разрешите исходящие HTTPS-соединения к домену этого сервиса, "
+            "проверьте VPN, прокси и доступность сети.\n"
+            f"Причина: {details}"
+        )
+    if dns_failure:
+        return (
+            f"Не удалось подключиться к {service}: не удалось определить "
+            "адрес сервера через DNS. Проверьте интернет-соединение, "
+            "DNS-настройки Windows, корпоративный прокси и VPN.\n"
+            "Если в Kaspersky выключена сетевой доступ для приложения "
+            "Sablin's Field Note.exe, разрешите сетевую активность для "
+            "этого приложения и доменов suggestions.dadata.ru и "
+            "api.telegram.org. Не отключайте защиту Касперского целиком.\n"
+            f"Причина: {details}"
+        )
     return (
         f"Не удалось подключиться к {service}. Проверьте интернет-соединение, "
-        "настройки прокси и брандмауэра.\n"
+        "настройки прокси и брандмауэра. При корпоративном подключении "
+        "корневой сертификат центра сертификации должен быть установлен "
+        "в системном хранилище Windows.\n"
         f"Причина: {details}"
     )
 
@@ -2372,10 +2572,9 @@ def _telegram_api_request(bot_token, method, payload, content_type):
     )
     for attempt in range(3):
         try:
-            with request.urlopen(
+            with _urlopen_with_dns_fallback(
                 api_request,
                 timeout=20,
-                context=_URL_SSL_CONTEXT,
             ) as response:
                 response_body = response.read()
             break
@@ -2400,6 +2599,7 @@ def _telegram_api_request(bot_token, method, payload, content_type):
             HTTPException,
         ) as exception:
             if attempt < 2:
+                time.sleep(attempt + 1)
                 continue
             return (
                 "error",
@@ -3891,7 +4091,7 @@ class FieldNoteApp(tk.Tk):
         title_bar.pack_propagate(False)
         title = tk.Label(
             title_bar,
-            text="Лицензионное соглашение",
+            text="Лицензия MIT",
             background=COLORS["sidebar"],
             foreground=COLORS["sidebar_text"],
             font=("Segoe UI", 10, "bold"),
@@ -3935,7 +4135,7 @@ class FieldNoteApp(tk.Tk):
 
     def _show_license_agreement(self):
         dialog = tk.Toplevel(self)
-        dialog.title("Лицензионное соглашение")
+        dialog.title("Лицензия MIT")
         dialog.overrideredirect(True)
         dialog.configure(background=COLORS["border"])
         window_width = 720
@@ -3980,7 +4180,7 @@ class FieldNoteApp(tk.Tk):
 
         heading = tk.Label(
             content,
-            text="УСЛОВИЯ ИСПОЛЬЗОВАНИЯ ПРОГРАММЫ",
+            text="MIT LICENSE",
             background=COLORS["window"],
             foreground=COLORS["text"],
             font=("Segoe UI", 13, "bold"),
@@ -4030,7 +4230,7 @@ class FieldNoteApp(tk.Tk):
         checkbox_var = tk.BooleanVar(value=False)
         checkbox = tk.Checkbutton(
             content,
-            text="Я ознакомился и принимаю условия использования",
+            text="Я ознакомился и принимаю условия лицензии MIT",
             variable=checkbox_var,
             background=COLORS["window"],
             foreground=COLORS["text"],
@@ -4124,7 +4324,7 @@ class FieldNoteApp(tk.Tk):
 
     def _show_license_from_settings(self):
         dialog = tk.Toplevel(self)
-        dialog.title("Лицензионное соглашение")
+        dialog.title("Лицензия MIT")
         dialog.overrideredirect(True)
         dialog.configure(background=COLORS["border"])
         dialog.geometry("720x620")
@@ -12995,12 +13195,12 @@ class FieldNoteApp(tk.Tk):
         )
         ttk.Label(
             form,
-            text="Лицензионное соглашение",
+            text="Лицензия MIT",
             style="Section.TLabel",
         ).grid(row=20, column=0, sticky="w")
         tk.Label(
             form,
-            text="Можно повторно прочитать условия использования программы.",
+            text="Можно повторно прочитать текст лицензии MIT.",
             background=COLORS["surface"],
             foreground=COLORS["muted"],
             font=("Segoe UI", 9),
@@ -13008,7 +13208,7 @@ class FieldNoteApp(tk.Tk):
         ).grid(row=21, column=0, sticky="ew", pady=(8, 12))
         tk.Button(
             form,
-            text="Прочитать соглашение",
+            text="Прочитать лицензию",
             command=self._show_license_from_settings,
             background=COLORS["surface_alt"],
             foreground=COLORS["text"],

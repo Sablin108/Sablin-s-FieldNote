@@ -49,6 +49,7 @@
 | `{{claim_date}}` | Дата формирования претензии |
 | `{{organization_name}}`, `{{organization_short_name}}`, `{{organization_inn}}`, `{{organization_address}}` | Данные нашей организации из справочника |
 | `{{contractor_name}}`, `{{contractor_inn}}`, `{{contractor_address}}`, `{{contractor_email}}` | Данные подрядчика из справочника |
+| `{{contractor_director_full_name_dative}}` | ФИО руководителя подрядчика в дательном падеже с инициалами, например `Иванову И.И.` |
 | `{{protocol_numbers}}`, `{{protocol_dates}}`, `{{meeting_dates}}` | Номера и даты выбранных протоколов |
 | `{{absence_details}}`, `{{absence_protocols}}` | Сведения о непосещённых совещаниях |
 | `{{unfulfilled_items}}`, `{{unfulfilled_count}}` | Невыполненные пункты и их количество |
@@ -67,6 +68,10 @@
 - Python 3 и команда `py -3` или `python`, доступная в `PATH`.
 - Подключение к интернету при первой установке зависимостей.
 
+При запуске в корпоративной сети Windows приложение использует системное хранилище сертификатов. Для доступа к DaData и Telegram центр сертификации организации должен установить корневой сертификат прокси или аналога в доверенные корневые сертификаты Windows. Исключения для отдельных доменов не используются.
+
+Если сетевую активность приложения блокирует Kaspersky или другое средство защиты, разрешите исходящие HTTPS-соединения по портам и доменам приложения: `suggestions.dadata.ru` и `api.telegram.org`. Разрешение добавляйте только для `Sablin's Field Note.exe`, а не отключайте сетевую защиту целиком.
+
 ### Быстрый запуск
 
 1. Скачайте или клонируйте репозиторий.
@@ -79,7 +84,7 @@
 
 При первом запуске `run.bat` создаст виртуальное окружение `.venv`, установит зависимости из `requirements.txt` при необходимости и запустит приложение. Для создания окружения сценарий сначала использует `py -3`, а если этот лаунчер недоступен — `python`. При следующих запусках достаточно снова выполнить `run.bat`.
 
-При первом запуске приложения появится лицензионное соглашение. Чтобы продолжить, отметьте согласие и нажмите **«Принять»**; выбор сохраняется для текущего пользователя Windows отдельно от рабочей базы. Соглашение можно повторно открыть в разделе **«Настройки»**.
+При первом запуске приложения появится лицензия MIT. Чтобы продолжить, отметьте согласие и нажмите **«Принять»**; выбор сохраняется для текущего пользователя Windows отдельно от рабочей базы. Лицензию можно повторно открыть в разделе **«Настройки»**.
 
 ### Ручная установка
 
@@ -161,3 +166,12 @@ python -m venv .venv
 - Запуск в Windows: `run.bat`.
 
 Приложение использует Python, Tkinter, SQLite, `openpyxl`, `reportlab` и `Pillow`.
+
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+* **Committers and Reviewers:** [Sablin108](https://github.com)
+* **Approvers:** [Sablin108](https://github.com)
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
