@@ -1,5 +1,6 @@
 /.dadata_api_key*
 /.telegram_settings*
+/.protocol_draft.json
 /.venv/
 /.venv-build/
 /build/

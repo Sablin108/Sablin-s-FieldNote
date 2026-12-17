@@ -5,17 +5,17 @@ Set-Location $projectRoot
 
 $venvPython = Join-Path $projectRoot ".venv-build\Scripts\python.exe"
 if (-not (Test-Path $venvPython)) {
-    py -3 -m venv .venv-build
+    py -3 -m venv .venv-build 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "Build environment creation failed."
     }
 }
 
-& $venvPython -m pip install --upgrade pip
-& $venvPython -m pip install -r requirements.txt -r requirements-build.txt
-& $venvPython -c "from PIL import Image, ImageDraw, ImageFont; from pathlib import Path; p=Path('assets'); p.mkdir(exist_ok=True); s=256; image=Image.new('RGBA',(s,s),(0,0,0,0)); d=ImageDraw.Draw(image); d.rounded_rectangle((8,8,248,248),radius=52,fill='#111827',outline='#7C9CF5',width=10); font=ImageFont.truetype('segoeui.ttf',104); box=d.textbbox((0,0),'FN',font=font); d.text(((s-(box[2]-box[0]))/2,(s-(box[3]-box[1]))/2-box[1]),'FN',font=font,fill='#F8FAFC'); image.save(p/'app.ico',format='ICO',sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+& $venvPython -m pip install --upgrade pip 2>&1
+& $venvPython -m pip install -r requirements.txt -r requirements-build.txt 2>&1
+& $venvPython -c "from PIL import Image, ImageDraw, ImageFont; from pathlib import Path; p=Path('assets'); p.mkdir(exist_ok=True); s=256; image=Image.new('RGBA',(s,s),(0,0,0,0)); d=ImageDraw.Draw(image); d.rounded_rectangle((8,8,248,248),radius=52,fill='#111827',outline='#7C9CF5',width=10); font=ImageFont.truetype('segoeui.ttf',104); box=d.textbbox((0,0),'FN',font=font); d.text(((s-(box[2]-box[0]))/2,(s-(box[3]-box[1]))/2-box[1]),'FN',font=font,fill='#F8FAFC'); image.save(p/'app.ico',format='ICO',sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])" 2>&1
 if (Test-Path (Join-Path $projectRoot "fieldnote.db")) {
-    & $venvPython create_clean_database.py
+    & $venvPython create_clean_database.py 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "Clean database creation failed."
     }
@@ -23,14 +23,14 @@ if (Test-Path (Join-Path $projectRoot "fieldnote.db")) {
 if (-not (Test-Path (Join-Path $projectRoot "fieldnote-template.db"))) {
     throw "Clean database template is missing."
 }
-$buildPath = Join-Path $projectRoot "build-temp"
-$distPath = Join-Path $projectRoot "dist-build"
+$buildPath = Join-Path $env:TEMP ("SablinFieldNote-build-" + $PID)
+$distPath = Join-Path $env:TEMP ("SablinFieldNote-dist-" + $PID)
 foreach ($path in @($buildPath, $distPath)) {
     if (Test-Path $path) {
         Remove-Item -LiteralPath $path -Recurse -Force
     }
 }
-& $venvPython -m PyInstaller --clean --noconfirm --workpath $buildPath --distpath $distPath SablinsFieldNote.spec
+& $venvPython -m PyInstaller --clean --noconfirm --workpath $buildPath --distpath $distPath SablinsFieldNote.spec 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller build failed."
 }
@@ -42,7 +42,7 @@ $portableArchive = Join-Path $installerDir "Sablin's FieldNote-Portable.zip"
 if (Test-Path $portableArchive) {
     Remove-Item -LiteralPath $portableArchive
 }
-& tar.exe -a -c -f $portableArchive -C $distPath "Sablin's FieldNote"
+& tar.exe -a -c -f $portableArchive -C $distPath "Sablin's FieldNote" 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw "Portable archive creation failed."
 }
@@ -69,7 +69,7 @@ if (-not $isccPath) {
     exit 0
 }
 
-& $isccPath SablinsFieldNote.iss
+& $isccPath "/DDistDir=$distPath" SablinsFieldNote.iss 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw "Installer creation failed."
 }

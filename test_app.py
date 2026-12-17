@@ -1,9 +1,48 @@
+import sqlite3
 import unittest
+from contextlib import closing
 from datetime import date
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import tkinter as tk
+from unittest.mock import patch
 
 import app
+
+
+class IntegrationConnectionRegressionTests(unittest.TestCase):
+    def test_dadata_connection_error_includes_underlying_reason(self):
+        with patch.object(
+            app.request,
+            "urlopen",
+            side_effect=app.error.URLError("certificate verify failed"),
+        ):
+            status, message = app._fetch_dadata_response(None)
+
+        self.assertEqual(status, "request_error")
+        self.assertIn("certificate verify failed", message)
+        self.assertIn("прокси и брандмауэра", message)
+
+    def test_telegram_connection_error_redacts_bot_token(self):
+        bot_token = "123456:secret-token"
+        with patch.object(
+            app.request,
+            "urlopen",
+            side_effect=app.error.URLError(
+                f"connection failed for {bot_token}"
+            ),
+        ):
+            status, message = app._telegram_api_request(
+                bot_token,
+                "sendMessage",
+                b"",
+                "application/json",
+            )
+
+        self.assertEqual(status, "error")
+        self.assertNotIn(bot_token, message)
+        self.assertIn("[скрыт]", message)
 
 
 class AnalyticsRegressionTests(unittest.TestCase):
@@ -55,6 +94,422 @@ class AnalyticsRegressionTests(unittest.TestCase):
 
 
 class ClaimRegressionTests(unittest.TestCase):
+    def test_batch_claim_uses_task_date_when_database_date_is_missing(self):
+        settings = {
+            "fine_task_delay": "150",
+            "fine_task_delay_adjusted": "1",
+            "fine_task_delay_effective_date": "01.01.2026",
+            "fine_task_delay_previous": "100",
+        }
+
+        amount = app._calculate_claim_fine(
+            settings,
+            [{"number": "2", "date": ""}],
+            [
+                {
+                    "contract": "Договор №2 от 15.03.2025",
+                    "count": 1,
+                }
+            ],
+        )
+
+        self.assertEqual(amount, "100 (сто) рублей 00 копеек")
+
+    def test_batch_claim_with_both_bases_uses_task_date_for_adjusted_fines(self):
+        protocol = {
+            "id": 1,
+            "number": "10",
+            "date": "01.02.2026",
+            "snapshot": {
+                "absent_organizations": ["Подрядчик А"],
+                "basis_tasks": [
+                    {
+                        "index": 1,
+                        "organization": "Подрядчик А",
+                        "content": "Выполнить работу",
+                        "due_date": "01.02.2026",
+                        "status": "Не выполнено",
+                        "contract": "Договор №2 от 15.03.2025",
+                    }
+                ],
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            database_path = root / "claims.db"
+            template_path = root / "template.docx"
+            with closing(sqlite3.connect(database_path)) as connection:
+                connection.execute(
+                    "CREATE TABLE object_settings (key TEXT, value TEXT)"
+                )
+                connection.executemany(
+                    "INSERT INTO object_settings (key, value) VALUES (?, ?)",
+                    [
+                        ("fine_task_delay", "150"),
+                        ("fine_task_delay_adjusted", "1"),
+                        ("fine_task_delay_effective_date", "01.01.2026"),
+                        ("fine_task_delay_previous", "100"),
+                        ("fine_meeting_absence", "60"),
+                        ("fine_meeting_absence_adjusted", "1"),
+                        (
+                            "fine_meeting_absence_effective_date",
+                            "01.01.2026",
+                        ),
+                        ("fine_meeting_absence_previous", "40"),
+                    ],
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE contractors (
+                        id INTEGER PRIMARY KEY,
+                        organization_name TEXT,
+                        inn TEXT,
+                        email TEXT,
+                        legal_address TEXT,
+                        director_position TEXT
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO contractors (
+                        organization_name, inn, email, legal_address,
+                        director_position
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    ("Подрядчик А", "", "", "", ""),
+                )
+                connection.commit()
+
+            template = app.Document()
+            template.add_paragraph("{{claim_fine_amount}}")
+            template.add_paragraph("{{absence_fine_amount}}")
+            template.add_paragraph("{{absence_fine_rate}}")
+            template.save(template_path)
+
+            with patch.object(app, "DB_PATH", database_path):
+                document = app._build_contractor_claim_document(
+                    "Подрядчик А",
+                    [protocol],
+                    include_absence=True,
+                    include_nonperformance=True,
+                    selected_contracts=[],
+                    template_path=template_path,
+                )
+
+        rendered_text = "\n".join(
+            paragraph.text for paragraph in document.paragraphs
+        )
+        self.assertIn("100 (сто) рублей 00 копеек", rendered_text)
+        self.assertIn("40 (сорок) рублей 00 копеек", rendered_text)
+
+    def test_license_acceptance_marker_is_persistent_outside_database(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            marker_path = Path(temporary_directory) / "license-accepted"
+            with patch.object(app, "LICENSE_ACCEPTANCE_PATH", marker_path):
+                app.FieldNoteApp._save_license_acceptance()
+                accepted = app.FieldNoteApp._license_accepted(
+                    SimpleNamespace()
+                )
+                marker_value = marker_path.read_text(encoding="utf-8")
+
+        self.assertTrue(accepted)
+        self.assertEqual(marker_value, "accepted")
+
+    def test_legacy_license_marker_does_not_skip_current_version_prompt(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            legacy_marker = root / "Sablin's FieldNote.license-accepted"
+            current_marker = (
+                root / f"Sablin's FieldNote.license-accepted-{app.APP_VERSION}"
+            )
+            legacy_marker.write_text("accepted", encoding="utf-8")
+
+            with patch.object(
+                app,
+                "LICENSE_ACCEPTANCE_PATH",
+                current_marker,
+            ):
+                accepted = app.FieldNoteApp._license_accepted(
+                    SimpleNamespace(_load_setting=lambda _key: None)
+                )
+
+        self.assertFalse(accepted)
+
+    def test_batch_claim_builder_renders_contractor_and_relevant_protocol(self):
+        protocol = {
+            "id": 1,
+            "number": "10",
+            "date": "01.02.2026",
+            "snapshot": {
+                "absent_organizations": ["Подрядчик А"],
+                "basis_tasks": [],
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            database_path = root / "claims.db"
+            template_path = root / "template.docx"
+            with closing(sqlite3.connect(database_path)) as connection:
+                connection.execute(
+                    "CREATE TABLE object_settings (key TEXT, value TEXT)"
+                )
+                connection.executemany(
+                    "INSERT INTO object_settings (key, value) VALUES (?, ?)",
+                    [
+                        ("fine_meeting_absence", "100"),
+                        ("fine_meeting_absence_adjusted", "0"),
+                    ],
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE contractors (
+                        id INTEGER PRIMARY KEY,
+                        organization_name TEXT,
+                        inn TEXT,
+                        email TEXT,
+                        legal_address TEXT,
+                        director_position TEXT
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO contractors (
+                        organization_name, inn, email, legal_address,
+                        director_position
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "Подрядчик А",
+                        "1234567890",
+                        "a@example.test",
+                        "Адрес",
+                        "Директор",
+                    ),
+                )
+                connection.commit()
+
+            template = app.Document()
+            template.add_paragraph("{{contractor_name}}")
+            template.add_paragraph("{{protocol_numbers}}")
+            template.add_paragraph("{{absence_details}}")
+            template.save(template_path)
+
+            with patch.object(app, "DB_PATH", database_path):
+                document = app._build_contractor_claim_document(
+                    "Подрядчик А",
+                    [protocol],
+                    include_absence=True,
+                    include_nonperformance=False,
+                    selected_contracts=[],
+                    template_path=template_path,
+                )
+
+        rendered_text = "\n".join(
+            paragraph.text for paragraph in document.paragraphs
+        )
+        self.assertIn("Подрядчик А", rendered_text)
+        self.assertIn("№10", rendered_text)
+        self.assertIn("подрядчик отсутствовал", rendered_text)
+
+    def test_task_only_claim_does_not_require_absence_contract_date(self):
+        protocol = {
+            "id": 1,
+            "number": "10",
+            "date": "01.02.2026",
+            "snapshot": {
+                "absent_organizations": [],
+                "basis_tasks": [
+                    {
+                        "index": 1,
+                        "organization": "Подрядчик А",
+                        "content": "Выполнить работу",
+                        "due_date": "01.02.2026",
+                        "status": "Не выполнено",
+                        "contract": "Договор №2",
+                    }
+                ],
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            database_path = root / "claims.db"
+            template_path = root / "template.docx"
+            with closing(sqlite3.connect(database_path)) as connection:
+                connection.execute(
+                    "CREATE TABLE object_settings (key TEXT, value TEXT)"
+                )
+                connection.executemany(
+                    "INSERT INTO object_settings (key, value) VALUES (?, ?)",
+                    [
+                        ("fine_task_delay", "150"),
+                        ("fine_task_delay_adjusted", "0"),
+                        ("fine_meeting_absence", "60"),
+                        ("fine_meeting_absence_adjusted", "1"),
+                        (
+                            "fine_meeting_absence_effective_date",
+                            "01.01.2026",
+                        ),
+                        ("fine_meeting_absence_previous", "40"),
+                    ],
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE contractors (
+                        id INTEGER PRIMARY KEY,
+                        organization_name TEXT,
+                        inn TEXT,
+                        email TEXT,
+                        legal_address TEXT,
+                        director_position TEXT
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO contractors (organization_name)
+                    VALUES (?)
+                    """,
+                    ("Подрядчик А",),
+                )
+                connection.commit()
+
+            template = app.Document()
+            template.add_paragraph("{{absence_fine_rate}}")
+            template.add_paragraph("{{claim_fine_amount}}")
+            template.save(template_path)
+
+            with patch.object(app, "DB_PATH", database_path):
+                document = app._build_contractor_claim_document(
+                    "Подрядчик А",
+                    [protocol],
+                    include_absence=True,
+                    include_nonperformance=True,
+                    selected_contracts=[],
+                    template_path=template_path,
+                )
+
+        rendered_text = "\n".join(
+            paragraph.text for paragraph in document.paragraphs
+        )
+        self.assertEqual(document.paragraphs[0].text, "")
+        self.assertIn("150 (сто пятьдесят) рублей 00 копеек", rendered_text)
+
+    def test_batch_claim_output_paths_are_safe_and_do_not_overwrite(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_dir = Path(temporary_directory)
+            reserved_names = set()
+            first_path = app._claim_batch_output_path(
+                output_dir,
+                "ООО / подрядчик",
+                reserved_names,
+            )
+            first_path.touch()
+            second_path = app._claim_batch_output_path(
+                output_dir,
+                "ООО / подрядчик",
+                reserved_names,
+            )
+
+        self.assertNotEqual(first_path, second_path)
+        self.assertIn("(2)", second_path.stem)
+        self.assertNotIn("/", first_path.name)
+
+    def test_batch_claim_targets_only_include_matching_incidents(self):
+        protocols = [
+            {
+                "id": 1,
+                "number": "10",
+                "date": "01.02.2026",
+                "snapshot": {
+                    "absent_organizations": ["Отсутствовал"],
+                    "basis_tasks": [
+                        {
+                            "organization": "Не выполнил",
+                            "content": "Поручение",
+                            "status": "Не выполнено",
+                            "due_date": "01.02.2026",
+                            "contract": "№2 от 01.01.2026",
+                        },
+                        {
+                            "organization": "Выполнил",
+                            "content": "Поручение",
+                            "status": "Выполнено",
+                            "due_date": "01.02.2026",
+                            "contract": "№3 от 01.01.2026",
+                        },
+                    ],
+                },
+            },
+            {
+                "id": 2,
+                "number": "11",
+                "date": "02.02.2026",
+                "snapshot": {
+                    "absent_organizations": [],
+                    "basis_tasks": [],
+                },
+            },
+        ]
+
+        targets = app._claim_batch_targets(
+            protocols,
+            ["Отсутствовал", "Не выполнил", "Выполнил"],
+            include_absence=True,
+            include_nonperformance=True,
+        )
+
+        self.assertEqual(
+            [
+                (
+                    target["contractor_name"],
+                    [protocol["number"] for protocol in target["protocols"]],
+                )
+                for target in targets
+            ],
+            [("Отсутствовал", ["10"]), ("Не выполнил", ["10"])],
+        )
+
+    def test_batch_claim_options_exclude_our_organizations_from_history(self):
+        self.assertEqual(
+            app._claim_available_contractor_names(
+                [
+                    'ООО СК "КОНТИНЕНТ"',
+                    "Подрядчик А",
+                    'ооо ск "континент"',
+                ],
+                [' ООО СК "Континент" '],
+            ),
+            ("Подрядчик А",),
+        )
+
+    def test_batch_claim_contracts_use_task_contracts_unless_absent(self):
+        contracts = [
+            {"number": "1", "date": "01.01.2025", "subject": "Общий договор"},
+            {"number": "2", "date": "01.02.2025", "subject": "Работы"},
+        ]
+        unfulfilled_items = [{"contract": "№2 от 01.02.2025"}]
+
+        self.assertEqual(
+            app._claim_batch_contracts(
+                contracts,
+                unfulfilled_items,
+                [],
+            ),
+            [contracts[1]],
+        )
+        self.assertEqual(
+            app._claim_batch_contracts(
+                contracts,
+                unfulfilled_items,
+                ["Протокол №10 от 01.03.2025"],
+            ),
+            contracts,
+        )
+
     def test_multiple_contracts_use_latest_contract_date_for_absence_fine(self):
         settings = {
             "fine_meeting_absence": "100",
@@ -116,6 +571,45 @@ class ProtocolDraftRegressionTests(unittest.TestCase):
 
         self.assertFalse(app.FieldNoteApp._protocol_draft_has_data(None, draft))
 
+    def test_default_form_values_do_not_create_draft(self):
+        draft = {
+            "general": {
+                "protocol_number": "",
+                "protocol_date": "",
+                "next_meeting_date": "",
+                "meeting_hour": "09",
+                "meeting_minute": "00",
+                "today": True,
+                "manual_basis": True,
+                "previous_number": "",
+                "previous_date": "",
+                "task_sort": "По алфавитному порядку",
+            },
+            "basis_tasks": [],
+            "current_tasks": [
+                {
+                    "content": "",
+                    "organization": "",
+                    "responsible": "",
+                    "due_date": "",
+                    "contract": "",
+                    "next_meeting": False,
+                }
+            ],
+            "appendix_tasks": [
+                {
+                    "content": "",
+                    "all_contractors": False,
+                    "selected_contractors": [],
+                    "responsible_by_contractor": {},
+                }
+            ],
+            "absent_organizations": [],
+            "current_snapshot": None,
+        }
+
+        self.assertFalse(app.FieldNoteApp._protocol_draft_has_data(None, draft))
+
     def test_filled_form_creates_draft(self):
         draft = {
             "general": {"protocol_number": "42"},
@@ -134,6 +628,44 @@ class ProtocolDraftRegressionTests(unittest.TestCase):
         }
 
         self.assertTrue(app.FieldNoteApp._protocol_draft_has_data(None, draft))
+
+    def test_license_marker_is_created_in_missing_parent_directory(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            marker_path = (
+                Path(temporary_directory)
+                / "nested"
+                / "Sablin's FieldNote.license-accepted"
+            )
+            with patch.object(app, "LICENSE_ACCEPTANCE_PATH", marker_path):
+                app.FieldNoteApp._save_license_acceptance()
+                self.assertTrue(marker_path.is_file())
+                self.assertEqual(
+                    marker_path.read_text(encoding="utf-8"),
+                    "accepted",
+                )
+
+    def test_database_license_setting_does_not_skip_current_marker(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            marker_path = Path(temporary_directory) / "license-accepted"
+            with patch.object(app, "LICENSE_ACCEPTANCE_PATH", marker_path):
+                accepted = app.FieldNoteApp._license_accepted(
+                    SimpleNamespace(
+                        _load_setting=lambda _key: "true",
+                    )
+                )
+        self.assertFalse(accepted)
+
+    def test_basis_task_column_widths_fill_available_canvas(self):
+        widths = app._basis_task_column_widths(
+            1500,
+            (1, 4, 3, 2, 2, 3),
+        )
+        self.assertEqual(sum(widths), 1500)
+        self.assertGreater(widths[1], widths[2])
+        self.assertEqual(
+            len(widths),
+            6,
+        )
 
     def test_contractor_tab_widget_is_not_treated_as_protocol_widget(self):
         root = tk.Tk()

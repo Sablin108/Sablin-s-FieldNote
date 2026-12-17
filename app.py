@@ -70,6 +70,18 @@ CONTRACT_DATE_PLACEHOLDER = "ДД/ММ/ГГГГ"
 APP_VERSION = "1.0.2"
 
 
+def _basis_task_column_widths(canvas_width, column_weights):
+    if canvas_width <= 0:
+        return [0 for _weight in column_weights]
+    total_weight = sum(column_weights)
+    widths = [
+        canvas_width * weight // total_weight
+        for weight in column_weights
+    ]
+    widths[-1] += canvas_width - sum(widths)
+    return widths
+
+
 def _windows_font_path(filename):
     windows_path = Path(os.environ.get("WINDIR", r"C:\Windows"))
     font_path = windows_path / "Fonts" / filename
@@ -78,7 +90,8 @@ def _windows_font_path(filename):
     raise OSError(f"Не найден системный шрифт: {font_path}")
 
 
-_URL_SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+_URL_SSL_CONTEXT = ssl.create_default_context()
+_URL_SSL_CONTEXT.load_verify_locations(cafile=certifi.where())
 
 
 def _is_valid_date_input(value):
@@ -335,6 +348,40 @@ API_KEY_PATH = APPLICATION_DATA_PATH / ".dadata_api_key"
 TELEGRAM_SETTINGS_PATH = APPLICATION_DATA_PATH / ".telegram_settings"
 PROTOCOL_DRAFT_PATH = APPLICATION_DATA_PATH / ".protocol_draft.json"
 FEEDBACK_EMAIL = "sablin.artem@mail.ru"
+LICENSE_ACCEPTANCE_KEY = "license_accepted"
+LICENSE_ACCEPTANCE_PATH = Path(
+    os.environ.get(
+        "LOCALAPPDATA",
+        str(Path.home() / "AppData" / "Local"),
+    )
+) / f"Sablin's FieldNote.license-accepted-{APP_VERSION}"
+LICENSE_TEXT = """УСЛОВИЯ ИСПОЛЬЗОВАНИЯ ПРОГРАММЫ «SABLIN'S FIELDNOTE»
+
+Автор (Правообладатель): Саблин Артем Эрикович, 2026 г.
+
+1. Предоставление прав
+Автор безвозмездно предоставляет Пользователю право на установку и использование программы «Sablin's FieldNote» на персональных компьютерах для автоматизации подготовки протоколов совещаний, ведения справочников и аналитики.
+
+Пользователь вправе передавать дистрибутив программы коллегам и партнёрам при условии сохранения настоящего соглашения. Запрещается продавать программу, сдавать её в аренду, декомпилировать или выдавать себя за её автора.
+
+2. Обработка, хранение и передача данных
+База данных (fieldnote.db) и сформированные документы хранятся локально на компьютере Пользователя и не передаются Автору. Ключи API и токены шифруются средствами Windows DPAPI и доступны только в рамках текущей учётной записи Windows.
+
+При настройке Пользователем интеграций программа передаёт данные во внешние сервисы по реквизитам Пользователя:
+— в сервис DaData (запросы по ИНН для заполнения справочника контрагентов);
+— в мессенджер Telegram (отправка сводок по видам работ и изображений с аналитикой в указанный чат).
+
+Пользователь самостоятельно несёт ответственность за безопасность своей учётной записи Windows, сохранность ключей и токенов, корректность указанного ID чата Telegram, регулярное создание резервных копий базы данных, а также за соблюдение режима коммерческой тайны и законодательства о персональных данных.
+
+3. Отказ от гарантий и ограничение ответственности
+Программа предоставляется на условиях «КАК ЕСТЬ» (AS IS). Автор не гарантирует бесперебойную работу программы или её полное соответствие регламентам документооборота конкретной организации.
+
+Расчёты возможных штрафов в разделе «Аналитика» и тексты документов, сформированные в разделе «Претензии», носят исключительно справочный и вспомогательный характер. Пользователь обязан самостоятельно проверять корректность протоколов, реквизитов, дат, расчётов неустоек и юридических оснований перед подписанием документов или направлением претензий контрагентам.
+
+Автор не несёт ответственности за любые убытки, упущенную выгоду, срыв сроков работ, потерю данных при импорте резервных копий или судебные споры, возникшие при использовании программы.
+
+4. Поддержка и безопасность файлов
+Программа распространяется без обязательств Автора по технической поддержке, доработке и выпуску обновлений. В связи с отсутствием коммерческой цифровой подписи антивирусные системы могут проверять или блокировать установщик и исполняемые файлы; решение об их запуске Пользователь принимает самостоятельно."""
 CLAIM_TEMPLATE_FIELDS = {
     "claim_date": "Дата формирования претензии",
     "organization_name": "Полное наименование нашей организации",
@@ -528,7 +575,10 @@ def _format_claim_contract_sentence(
     return f"{verb} {contract_list}".rstrip().rstrip(".")
 
 
-def _claim_selected_contract_date(selected_contracts):
+def _claim_selected_contract_date(
+    selected_contracts,
+    unfulfilled_groups=(),
+):
     contract_dates = [
         parsed_date
         for contract in selected_contracts
@@ -536,9 +586,20 @@ def _claim_selected_contract_date(selected_contracts):
             parsed_date := _parse_claim_date(contract.get("date"))
         ) is not None
     ]
-    if not contract_dates:
-        return None
-    return max(contract_dates)
+    if contract_dates:
+        return max(contract_dates)
+
+    task_contract_dates = [
+        contract_date
+        for group in unfulfilled_groups
+        if (
+            contract_date := _claim_contract_date(
+                group.get("contract", ""),
+                selected_contracts,
+            )
+        ) is not None
+    ]
+    return max(task_contract_dates) if task_contract_dates else None
 
 
 def _parse_claim_date(value):
@@ -717,24 +778,52 @@ def _parse_claim_formatted_amount(value):
     return Decimal(match.group(1).replace(" ", ""))
 
 
+def _claim_contract_number_matches(contract_text, contract_number):
+    normalized_contract = re.sub(
+        r"\s+",
+        " ",
+        str(contract_text or ""),
+    ).strip().casefold()
+    normalized_number = str(contract_number or "").strip().casefold()
+    normalized_number = normalized_number.removeprefix("№").strip()
+    if not normalized_number:
+        return False
+    return re.search(
+        rf"(?<!\w){re.escape(normalized_number)}(?!\w)",
+        normalized_contract,
+    ) is not None
+
+
 def _claim_contract_date(contract_text, selected_contracts):
     normalized_contract = re.sub(r"\s+", " ", contract_text).strip().casefold()
     if not normalized_contract:
         if len(selected_contracts) == 1:
-            return _parse_claim_date(selected_contracts[0]["date"])
+            selected_date = _parse_claim_date(
+                selected_contracts[0].get("date")
+            )
+            if selected_date is not None:
+                return selected_date
         return None
 
     for contract in selected_contracts:
-        number = str(contract.get("number") or "").strip().casefold()
-        number = number.removeprefix("№").strip()
-        if number and (
-            normalized_contract == number
-            or normalized_contract.startswith(number)
-            or number in normalized_contract
+        if _claim_contract_number_matches(
+            normalized_contract,
+            contract.get("number"),
         ):
-            return _parse_claim_date(contract.get("date"))
+            selected_date = _parse_claim_date(contract.get("date"))
+            if selected_date is not None:
+                return selected_date
     if len(selected_contracts) == 1:
-        return _parse_claim_date(selected_contracts[0]["date"])
+        selected_date = _parse_claim_date(selected_contracts[0].get("date"))
+        if selected_date is not None:
+            return selected_date
+
+    date_match = re.search(
+        r"(?<!\d)(\d{1,2}[./]\d{1,2}[./]\d{4})(?!\d)",
+        normalized_contract,
+    )
+    if date_match:
+        return _parse_claim_date(date_match.group(1))
     return None
 
 
@@ -769,10 +858,14 @@ def _calculate_claim_absence_fine(
     settings,
     selected_contracts,
     absences,
+    unfulfilled_groups=(),
 ):
     if not absences:
         return ""
-    contract_date = _claim_selected_contract_date(selected_contracts)
+    contract_date = _claim_selected_contract_date(
+        selected_contracts,
+        unfulfilled_groups,
+    )
     rate = _claim_fine_rate(
         settings,
         contract_date,
@@ -781,8 +874,15 @@ def _calculate_claim_absence_fine(
     return _format_claim_fine_amount(rate * len(absences))
 
 
-def _calculate_claim_absence_fine_rate(settings, selected_contracts):
-    contract_date = _claim_selected_contract_date(selected_contracts)
+def _calculate_claim_absence_fine_rate(
+    settings,
+    selected_contracts,
+    unfulfilled_groups=(),
+):
+    contract_date = _claim_selected_contract_date(
+        selected_contracts,
+        unfulfilled_groups,
+    )
     rate = _claim_fine_rate(
         settings,
         contract_date,
@@ -1184,6 +1284,345 @@ def _claim_protocol_incidents(
                     if reference not in group["references"]:
                         group["references"].append(reference)
     return absences, unfulfilled_groups
+
+
+def _claim_batch_targets(
+    protocols,
+    contractor_names,
+    include_absence,
+    include_nonperformance,
+):
+    targets = []
+    for contractor_name in contractor_names:
+        relevant_protocols = []
+        for protocol in protocols:
+            absences, unfulfilled_groups = _claim_protocol_incidents(
+                [protocol],
+                contractor_name,
+                include_absence,
+                include_nonperformance,
+            )
+            if absences or unfulfilled_groups:
+                relevant_protocols.append(protocol)
+
+        if not relevant_protocols:
+            continue
+
+        absences, unfulfilled_groups = _claim_protocol_incidents(
+            relevant_protocols,
+            contractor_name,
+            include_absence,
+            include_nonperformance,
+        )
+        targets.append(
+            {
+                "contractor_name": contractor_name,
+                "protocols": relevant_protocols,
+                "absences": absences,
+                "unfulfilled_items": unfulfilled_groups,
+            }
+        )
+    return targets
+
+
+def _claim_available_contractor_names(
+    contractor_names,
+    our_organization_names,
+):
+    excluded_names = {
+        str(name or "").strip().casefold()
+        for name in our_organization_names
+        if str(name or "").strip()
+    }
+    candidates = {
+        str(name or "").strip()
+        for name in contractor_names
+        if str(name or "").strip()
+    }
+    return tuple(
+        sorted(
+            (
+                name
+                for name in candidates
+                if name.casefold() not in excluded_names
+            ),
+            key=lambda name: (name.casefold(), name),
+        )
+    )
+
+
+def _claim_batch_contracts(contracts, unfulfilled_items, absences):
+    if absences:
+        return list(contracts)
+    if not unfulfilled_items:
+        return []
+    if len(contracts) == 1:
+        return list(contracts)
+
+    selected_contracts = []
+    for contract in contracts:
+        if any(
+            _claim_contract_number_matches(
+                group.get("contract"),
+                contract.get("number"),
+            )
+            for group in unfulfilled_items
+        ):
+            selected_contracts.append(contract)
+    return selected_contracts
+
+
+def _claim_contractor_contract_rows(connection, contractor_name):
+    contractor = connection.execute(
+        """
+        SELECT id, contract_number, contract_date, contract_subject
+        FROM contractors
+        WHERE organization_name = ? AND is_our_organization = 0
+        ORDER BY id
+        LIMIT 1
+        """,
+        (contractor_name,),
+    ).fetchone()
+    if not contractor:
+        return []
+
+    contractor_id, number, date, subject = contractor
+    contract_rows = []
+    if number or date or subject:
+        contract_rows.append(
+            (f"legacy:{contractor_id}", number, date, subject)
+        )
+    contract_rows.extend(
+        (f"contract:{contract_id}", contract_number, contract_date, contract_subject)
+        for contract_id, contract_number, contract_date, contract_subject
+        in connection.execute(
+            """
+            SELECT id, contract_number, contract_date, contract_subject
+            FROM contractor_contracts
+            WHERE contractor_id = ?
+            ORDER BY sort_order, id
+            """,
+            (contractor_id,),
+        ).fetchall()
+        if contract_number or contract_date or contract_subject
+    )
+
+    unique_rows = []
+    seen_details = set()
+    for key, number, date, subject in contract_rows:
+        details = tuple(
+            str(value or "").strip()
+            for value in (number, date, subject)
+        )
+        if details in seen_details:
+            continue
+        seen_details.add(details)
+        unique_rows.append((key, *details))
+    return unique_rows
+
+
+def _build_contractor_claim_document(
+    contractor_name,
+    selected_protocols,
+    include_absence,
+    include_nonperformance,
+    selected_contracts,
+    template_path,
+):
+    absences, unfulfilled_items = _claim_protocol_incidents(
+        selected_protocols,
+        contractor_name,
+        include_absence,
+        include_nonperformance,
+    )
+    document = Document(str(template_path))
+    _process_claim_template_conditionals(
+        document,
+        {
+            "include_nonperformance": (
+                include_nonperformance and bool(unfulfilled_items)
+            ),
+            "include_absence": include_absence and bool(absences),
+            "include_nonperformance_and_absence": (
+                include_nonperformance
+                and include_absence
+                and bool(unfulfilled_items)
+                and bool(absences)
+            ),
+        },
+    )
+    found_fields = _docx_template_fields(document)
+    unknown_fields = sorted(found_fields.difference(CLAIM_TEMPLATE_FIELDS))
+    if unknown_fields:
+        raise ValueError(
+            "В шаблоне найдены неизвестные поля: "
+            + ", ".join(f"{{{{{field}}}}}" for field in unknown_fields)
+            + ". Проверьте список доступных полей."
+        )
+
+    with closing(sqlite3.connect(DB_PATH)) as connection:
+        settings = dict(
+            connection.execute(
+                """
+                SELECT key, value
+                FROM object_settings
+                WHERE key IN (
+                    'our_org_name', 'our_org_short_name',
+                    'our_org_inn', 'our_org_kpp', 'our_org_ogrn',
+                    'our_org_address', 'object_name',
+                    'fine_task_delay',
+                    'fine_task_delay_adjusted',
+                    'fine_task_delay_effective_date',
+                    'fine_task_delay_previous',
+                    'fine_meeting_absence',
+                    'fine_meeting_absence_adjusted',
+                    'fine_meeting_absence_effective_date',
+                    'fine_meeting_absence_previous'
+                )
+                """
+            ).fetchall()
+        )
+        contractor = connection.execute(
+            """
+            SELECT inn, email, legal_address, director_position
+            FROM contractors
+            WHERE organization_name = ?
+            ORDER BY id
+            LIMIT 1
+            """,
+            (contractor_name,),
+        ).fetchone()
+
+    protocols_text = [
+        f'№{protocol["number"] or "—"}'
+        for protocol in selected_protocols
+    ]
+    dates_text = [
+        protocol["date"] or "—"
+        for protocol in selected_protocols
+    ]
+    if unfulfilled_items:
+        for paragraph in list(_iter_docx_paragraphs(document)):
+            if re.search(
+                r"\{\{\s*unfulfilled_items\s*\}\}",
+                paragraph.text,
+            ):
+                _insert_claim_unfulfilled_table(
+                    document,
+                    paragraph,
+                    unfulfilled_items,
+                )
+    task_fine_amount = _calculate_claim_fine(
+        settings,
+        selected_contracts,
+        unfulfilled_items,
+    )
+    absence_fine_amount = _calculate_claim_absence_fine(
+        settings,
+        selected_contracts,
+        absences,
+        unfulfilled_items,
+    )
+    absence_fine_rate = (
+        _calculate_claim_absence_fine_rate(
+            settings,
+            selected_contracts,
+            unfulfilled_items,
+        )
+        if absences
+        else ""
+    )
+    values = {
+        "claim_date": datetime.now().strftime("%d.%m.%Y"),
+        "organization_name": _format_claim_organization_name(
+            settings.get("our_org_name", "")
+        ),
+        "organization_short_name": settings.get(
+            "our_org_short_name",
+            "",
+        ),
+        "organization_inn": settings.get("our_org_inn", ""),
+        "organization_kpp": settings.get("our_org_kpp", ""),
+        "organization_ogrn": settings.get("our_org_ogrn", ""),
+        "organization_address": _format_claim_address(
+            settings.get("our_org_address", "")
+        ),
+        "object_name": settings.get("object_name", ""),
+        "contractor_name": contractor_name,
+        "contractor_inn": contractor[0] if contractor else "",
+        "contractor_email": contractor[1] if contractor else "",
+        "contractor_address": _format_claim_address(
+            contractor[2] if contractor else ""
+        ),
+        "contractor_director_position_dative": (
+            _format_claim_director_position_dative(contractor[3])
+            if contractor
+            else ""
+        ),
+        "contract_sentence": _format_claim_contract_sentence(
+            selected_contracts,
+        ),
+        "claim_fine_amount": task_fine_amount,
+        "claim_total_fine_amount": _calculate_claim_total_fine_amount(
+            task_fine_amount,
+            absence_fine_amount,
+        ),
+        "absence_fine_amount": absence_fine_amount,
+        "absence_fine_rate": absence_fine_rate,
+        "protocol_numbers": "; ".join(protocols_text),
+        "protocol_dates": "; ".join(dates_text),
+        "meeting_dates": "; ".join(dates_text),
+        "absence_details": "\n".join(
+            f"{label}: подрядчик отсутствовал на совещании."
+            for label in absences
+        ),
+        "absence_protocols": "; ".join(
+            label.split(" от ", 1)[0]
+            for label in absences
+        ),
+        "absence_dates": _claim_absence_dates(absences),
+        "claim_protocol_references": _format_claim_protocol_references(
+            selected_protocols,
+            unfulfilled_items,
+            absences,
+        ),
+        "unfulfilled_items": "",
+        "unfulfilled_count": sum(
+            group["count"] for group in unfulfilled_items
+        ),
+    }
+    for paragraph in _iter_docx_paragraphs(document):
+        if re.search(
+            r"\{\{\s*claim_protocol_references\s*\}\}",
+            paragraph.text,
+        ):
+            _replace_claim_protocol_reference_field(
+                paragraph,
+                values["claim_protocol_references"],
+            )
+        else:
+            _replace_docx_paragraph_fields(paragraph, values)
+    return document
+
+
+def _claim_batch_output_path(output_dir, contractor_name, reserved_names):
+    contractor_part = re.sub(
+        r'[<>:/\\|?*\x00-\x1f]',
+        "-",
+        contractor_name,
+    ).replace('"', "").strip(" .-")
+    contractor_part = (contractor_part or "подрядчик")[:150].strip(" .-")
+    stem = (
+        f'Претензия {contractor_part} '
+        f'от {datetime.now():%d.%m.%Y}г'
+    )
+    path = Path(output_dir) / f"{stem}.docx"
+    suffix = 2
+    while path.exists() or path.name.casefold() in reserved_names:
+        path = Path(output_dir) / f"{stem} ({suffix}).docx"
+        suffix += 1
+    reserved_names.add(path.name.casefold())
+    return path
 
 
 def _claim_task_contract(task):
@@ -1682,14 +2121,32 @@ def _fetch_dadata_response(api_request):
             OSError,
             UnicodeDecodeError,
             ValueError,
-        ):
+        ) as exception:
             if attempt < 2:
                 continue
             return (
                 "request_error",
-                "Не удалось подключиться к Dadata. Проверьте интернет-соединение "
-                "и повторите попытку.",
+                _connection_error_message("Dadata", exception),
             )
+
+
+def _connection_error_message(service, exception, secret=""):
+    reason = (
+        exception.reason
+        if isinstance(exception, error.URLError)
+        else exception
+    )
+    details = str(reason).strip()
+    if secret:
+        details = details.replace(secret, "[скрыт]")
+    if not details:
+        details = type(reason).__name__
+    details = details[:300]
+    return (
+        f"Не удалось подключиться к {service}. Проверьте интернет-соединение, "
+        "настройки прокси и брандмауэра.\n"
+        f"Причина: {details}"
+    )
 
 
 def _create_telegram_analytics_image(analytics):
@@ -1941,13 +2398,16 @@ def _telegram_api_request(bot_token, method, payload, content_type):
             TimeoutError,
             OSError,
             HTTPException,
-        ):
+        ) as exception:
             if attempt < 2:
                 continue
             return (
                 "error",
-                "Не удалось подключиться к Telegram. Проверьте интернет-соединение "
-                "и повторите попытку.",
+                _connection_error_message(
+                    "Telegram",
+                    exception,
+                    bot_token,
+                ),
             )
 
     try:
@@ -2707,6 +3167,8 @@ class FieldNoteApp(tk.Tk):
         self.protocol_basis_date = ""
         self.protocol_basis_task_manual_mode = False
         self._protocol_basis_task_scroll_position = None
+        self._protocol_basis_task_align_after = None
+        self._protocol_basis_task_sync_after = None
         self.protocol("WM_DELETE_WINDOW", self._close_application)
 
         try:
@@ -2716,8 +3178,13 @@ class FieldNoteApp(tk.Tk):
 
         self._configure_styles()
         self._init_database()
-        self._build_layout()
-        self.after_idle(self._restore_protocol_draft)
+        self.withdraw()
+        if self._license_accepted():
+            self._build_layout()
+            self.deiconify()
+            self.after_idle(self._restore_protocol_draft)
+        else:
+            self.after_idle(self._ensure_license_accepted)
         self.after(50, self._process_background_results)
         self.bind_all("<Control-KeyPress>", self._paste_from_keyboard)
         self.bind_all("<Control-KeyRelease>", lambda _event: None)
@@ -3380,6 +3847,369 @@ class FieldNoteApp(tk.Tk):
             destroy_icon.restype = ctypes.c_int
             destroy_icon(icon_handle)
 
+    def _license_accepted(self):
+        if LICENSE_ACCEPTANCE_PATH.is_file():
+            return True
+        return False
+
+    @staticmethod
+    def _save_license_acceptance():
+        LICENSE_ACCEPTANCE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = LICENSE_ACCEPTANCE_PATH.with_name(
+            LICENSE_ACCEPTANCE_PATH.name + ".tmp"
+        )
+        temporary_path.write_text("accepted", encoding="utf-8")
+        temporary_path.replace(LICENSE_ACCEPTANCE_PATH)
+
+    def _ensure_license_accepted(self):
+        self.update_idletasks()
+        self.deiconify()
+        self.update()
+        if self._license_accepted():
+            self._build_layout()
+            self.after_idle(self._restore_protocol_draft)
+            return
+        self._show_license_agreement()
+
+    def _build_license_dialog_chrome(self, dialog, on_close):
+        dialog.overrideredirect(True)
+        dialog.configure(background=COLORS["border"])
+
+        shell = tk.Frame(
+            dialog,
+            background=COLORS["border"],
+            padx=1,
+            pady=1,
+        )
+        shell.pack(fill="both", expand=True)
+        title_bar = tk.Frame(
+            shell,
+            background=COLORS["sidebar"],
+            height=40,
+        )
+        title_bar.pack(fill="x")
+        title_bar.pack_propagate(False)
+        title = tk.Label(
+            title_bar,
+            text="Лицензионное соглашение",
+            background=COLORS["sidebar"],
+            foreground=COLORS["sidebar_text"],
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        )
+        title.pack(side="left", fill="both", expand=True, padx=14)
+        tk.Button(
+            title_bar,
+            text="×",
+            command=on_close,
+            background=COLORS["sidebar"],
+            foreground=COLORS["sidebar_muted"],
+            activebackground=COLORS["surface_alt"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 14),
+            width=4,
+            cursor="hand2",
+        ).pack(side="right", fill="y")
+        body = tk.Frame(shell, background=COLORS["window"])
+        body.pack(fill="both", expand=True)
+
+        drag_position = {}
+
+        def start_move(event):
+            drag_position["x"] = event.x_root - dialog.winfo_x()
+            drag_position["y"] = event.y_root - dialog.winfo_y()
+
+        def move_window(event):
+            if drag_position:
+                dialog.geometry(
+                    f"+{event.x_root - drag_position['x']}"
+                    f"+{event.y_root - drag_position['y']}"
+                )
+
+        for widget in (title_bar, title):
+            widget.bind("<ButtonPress-1>", start_move)
+            widget.bind("<B1-Motion>", move_window)
+        return body
+
+    def _show_license_agreement(self):
+        dialog = tk.Toplevel(self)
+        dialog.title("Лицензионное соглашение")
+        dialog.overrideredirect(True)
+        dialog.configure(background=COLORS["border"])
+        window_width = 720
+        window_height = 620
+        x = max(0, (dialog.winfo_screenwidth() - window_width) // 2)
+        y = max(0, (dialog.winfo_screenheight() - window_height) // 2)
+        dialog.geometry(
+            f"{window_width}x{window_height}+{x}+{y}"
+        )
+        dialog.minsize(620, 480)
+        dialog.transient(self)
+        dialog.grab_set()
+
+        def close_license():
+            dialog.destroy()
+            self.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", close_license)
+        content_parent = self._build_license_dialog_chrome(
+            dialog,
+            close_license,
+        )
+        dialog.state("normal")
+        dialog.geometry(
+            f"{window_width}x{window_height}+{x}+{y}"
+        )
+        dialog.update()
+        dialog.update_idletasks()
+        dialog.deiconify()
+        dialog.lift()
+        dialog.focus_force()
+        dialog.attributes("-topmost", True)
+        dialog.after(
+            300,
+            lambda: dialog.attributes("-topmost", False),
+        )
+
+        content = tk.Frame(content_parent, background=COLORS["window"])
+        content.pack(fill="both", expand=True, padx=24, pady=20)
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(0, weight=0)
+
+        heading = tk.Label(
+            content,
+            text="УСЛОВИЯ ИСПОЛЬЗОВАНИЯ ПРОГРАММЫ",
+            background=COLORS["window"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 13, "bold"),
+            anchor="w",
+        )
+        heading.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        content.rowconfigure(1, weight=1)
+
+        text_frame = tk.Frame(
+            content,
+            background=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        text_frame.grid(row=1, column=0, sticky="nsew")
+        text_frame.columnconfigure(0, weight=1)
+        text_frame.rowconfigure(0, weight=1)
+
+        license_text = tk.Text(
+            text_frame,
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 10),
+            relief="flat",
+            borderwidth=0,
+            padx=18,
+            pady=16,
+            wrap="word",
+        )
+        license_text.grid(row=0, column=0, sticky="nsew")
+        license_text.insert("1.0", LICENSE_TEXT)
+        license_text.configure(
+            state="disabled",
+            selectbackground=COLORS["accent"],
+            selectforeground="#0B1220",
+            cursor="arrow",
+        )
+        scrollbar = ttk.Scrollbar(
+            text_frame,
+            orient="vertical",
+            command=license_text.yview,
+            style="FieldNote.Vertical.TScrollbar",
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        license_text.configure(yscrollcommand=scrollbar.set)
+
+        checkbox_var = tk.BooleanVar(value=False)
+        checkbox = tk.Checkbutton(
+            content,
+            text="Я ознакомился и принимаю условия использования",
+            variable=checkbox_var,
+            background=COLORS["window"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["window"],
+            activeforeground=COLORS["text"],
+            selectcolor=COLORS["surface_alt"],
+            disabledforeground=COLORS["muted"],
+            font=("Segoe UI", 10),
+            anchor="w",
+            borderwidth=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        checkbox.grid(row=2, column=0, sticky="w", pady=(14, 10))
+
+        actions = tk.Frame(content, background=COLORS["window"])
+        actions.grid(row=3, column=0, sticky="e")
+        acceptance_error = tk.Label(
+            content,
+            text="",
+            background=COLORS["window"],
+            foreground="#F87171",
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=660,
+        )
+        acceptance_error.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+
+        accept_button = tk.Button(
+            actions,
+            text="Принять",
+            state="disabled",
+            background=COLORS["accent"],
+            foreground="#0B1220",
+            activebackground=COLORS["accent_hover"],
+            activeforeground="#0B1220",
+            disabledforeground=COLORS["muted"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        )
+        accept_button.pack(side="left")
+
+        def accept():
+            if not checkbox_var.get():
+                return
+            try:
+                self._save_license_acceptance()
+            except OSError as error:
+                acceptance_error.configure(
+                    text=f"Не удалось сохранить согласие: {error}"
+                )
+                return
+            dialog.destroy()
+            self._build_layout()
+            self.after_idle(self._restore_protocol_draft)
+
+        accept_button.configure(command=accept)
+
+        def decline():
+            dialog.destroy()
+            self.destroy()
+
+        tk.Button(
+            actions,
+            text="Отклонить",
+            command=decline,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        ).pack(side="left", padx=(10, 0))
+
+        def toggle_accept(_event=None):
+            accept_button.configure(
+                state="normal" if checkbox_var.get() else "disabled"
+            )
+
+        checkbox.configure(command=toggle_accept)
+        dialog.bind("<Return>", lambda _event: accept() if checkbox_var.get() else None)
+
+    def _show_license_from_settings(self):
+        dialog = tk.Toplevel(self)
+        dialog.title("Лицензионное соглашение")
+        dialog.overrideredirect(True)
+        dialog.configure(background=COLORS["border"])
+        dialog.geometry("720x620")
+        dialog.minsize(620, 480)
+        dialog.transient(self)
+        content_parent = self._build_license_dialog_chrome(
+            dialog,
+            dialog.destroy,
+        )
+        content = tk.Frame(content_parent, background=COLORS["window"])
+        content.pack(fill="both", expand=True, padx=24, pady=20)
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(0, weight=1)
+        text_frame = tk.Frame(
+            content,
+            background=COLORS["surface"],
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
+        text_frame.grid(row=0, column=0, sticky="nsew")
+        text_frame.columnconfigure(0, weight=1)
+        text_frame.rowconfigure(0, weight=1)
+        license_text = tk.Text(
+            text_frame,
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Segoe UI", 10),
+            relief="flat",
+            borderwidth=0,
+            padx=18,
+            pady=16,
+            wrap="word",
+        )
+        license_text.grid(row=0, column=0, sticky="nsew")
+        license_text.insert("1.0", LICENSE_TEXT)
+        license_text.configure(
+            state="disabled",
+            selectbackground=COLORS["accent"],
+            selectforeground="#0B1220",
+            cursor="arrow",
+        )
+        scrollbar = ttk.Scrollbar(
+            text_frame,
+            orient="vertical",
+            command=license_text.yview,
+            style="FieldNote.Vertical.TScrollbar",
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        license_text.configure(yscrollcommand=scrollbar.set)
+        tk.Button(
+            content,
+            text="Закрыть",
+            command=dialog.destroy,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=18,
+            pady=9,
+            cursor="hand2",
+        ).grid(row=1, column=0, sticky="e", pady=(14, 0))
+        dialog.update_idletasks()
+        x = self.winfo_rootx() + (
+            self.winfo_width() - dialog.winfo_width()
+        ) // 2
+        y = self.winfo_rooty() + (
+            self.winfo_height() - dialog.winfo_height()
+        ) // 2
+        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
+        dialog.lift()
+        dialog.focus_force()
+        dialog.grab_set()
+        dialog.attributes("-topmost", True)
+        dialog.after(
+            300,
+            lambda: (
+                dialog.attributes("-topmost", False)
+                if dialog.winfo_exists()
+                else None
+            ),
+        )
+
     def _is_protocol_draft_widget(self, widget):
         if not isinstance(widget, (tk.Misc, str)):
             return False
@@ -3430,7 +4260,6 @@ class FieldNoteApp(tk.Tk):
                 general.get("protocol_number"),
                 general.get("protocol_date"),
                 general.get("next_meeting_date"),
-                general.get("manual_basis"),
                 general.get("previous_number"),
                 general.get("previous_date"),
                 draft.get("basis_snapshot"),
@@ -4364,8 +5193,8 @@ class FieldNoteApp(tk.Tk):
         ttk.Label(
             header,
             text=(
-                "Подготовьте претензию подрядчику по одному или нескольким "
-                "сохранённым протоколам."
+                "Подготовьте претензию одному подрядчику или всем "
+                "подрядчикам по выбранным протоколам."
             ),
             style="PageSubtitle.TLabel",
         ).pack(anchor="w", pady=(4, 0))
@@ -4391,15 +5220,51 @@ class FieldNoteApp(tk.Tk):
         form.columnconfigure(1, weight=1)
         ttk.Label(
             form,
-            text="Подрядчик",
+            text="Режим",
             style="Section.TLabel",
         ).grid(row=0, column=0, sticky="w", padx=(0, 12), pady=(0, 8))
+        mode_frame = ttk.Frame(form, style="Surface.TFrame")
+        mode_frame.grid(row=0, column=1, sticky="w", pady=(0, 8))
+        self.claim_mode_var = tk.StringVar(value="contractor")
+        for column, (value, text) in enumerate(
+            (
+                ("contractor", "По подрядчику"),
+                ("protocols", "По протоколам — все подрядчики"),
+            )
+        ):
+            tk.Radiobutton(
+                mode_frame,
+                text=text,
+                variable=self.claim_mode_var,
+                value=value,
+                command=self._on_claim_mode_changed,
+                background=COLORS["surface"],
+                foreground=COLORS["text"],
+                activebackground=COLORS["surface"],
+                activeforeground=COLORS["text"],
+                selectcolor=COLORS["surface_alt"],
+                font=("Segoe UI", 9),
+                anchor="w",
+            ).grid(row=0, column=column, sticky="w", padx=(0, 18))
+
+        self.claim_contractor_label = ttk.Label(
+            form,
+            text="Подрядчик",
+            style="Section.TLabel",
+        )
+        self.claim_contractor_label.grid(
+            row=1,
+            column=0,
+            sticky="w",
+            padx=(0, 12),
+            pady=(0, 8),
+        )
         self.claim_contractor_combo = ttk.Combobox(
             form,
             style="Dark.TCombobox",
         )
         self.claim_contractor_combo.grid(
-            row=0,
+            row=1,
             column=1,
             sticky="ew",
             pady=(0, 8),
@@ -4431,14 +5296,14 @@ class FieldNoteApp(tk.Tk):
         self.claim_contract_vars = []
         self.claim_contract_contractor = ""
         self.claim_contract_label.grid(
-            row=1,
+            row=2,
             column=0,
             sticky="nw",
             padx=(0, 12),
             pady=(8, 8),
         )
         self.claim_contract_frame.grid(
-            row=1,
+            row=2,
             column=1,
             sticky="ew",
             pady=(8, 8),
@@ -4450,15 +5315,15 @@ class FieldNoteApp(tk.Tk):
             form,
             text="Протоколы (Ctrl/Shift — несколько)",
             style="Section.TLabel",
-        ).grid(row=2, column=0, sticky="nw", padx=(0, 12), pady=(8, 8))
+        ).grid(row=3, column=0, sticky="nw", padx=(0, 12), pady=(8, 8))
         protocol_list_frame = ttk.Frame(form, style="Surface.TFrame")
         protocol_list_frame.grid(
-            row=2,
+            row=3,
             column=1,
             sticky="nsew",
             pady=(8, 8),
         )
-        form.rowconfigure(2, weight=1)
+        form.rowconfigure(3, weight=1)
         self.claim_protocol_list = tk.Listbox(
             protocol_list_frame,
             selectmode=tk.EXTENDED,
@@ -4485,12 +5350,12 @@ class FieldNoteApp(tk.Tk):
         )
 
         reason_frame = ttk.Frame(form, style="Surface.TFrame")
-        reason_frame.grid(row=3, column=1, sticky="w", pady=(8, 4))
+        reason_frame.grid(row=4, column=1, sticky="w", pady=(8, 4))
         ttk.Label(
             form,
             text="Основание",
             style="Section.TLabel",
-        ).grid(row=3, column=0, sticky="nw", padx=(0, 12), pady=(8, 4))
+        ).grid(row=4, column=0, sticky="nw", padx=(0, 12), pady=(8, 4))
         self.claim_include_absence_var = tk.BooleanVar(value=False)
         self.claim_include_nonperformance_var = tk.BooleanVar(value=False)
         for column, (text, variable) in enumerate(
@@ -4519,10 +5384,10 @@ class FieldNoteApp(tk.Tk):
             form,
             text="Шаблон Word",
             style="Section.TLabel",
-        ).grid(row=4, column=0, sticky="w", padx=(0, 12), pady=(12, 4))
+        ).grid(row=5, column=0, sticky="w", padx=(0, 12), pady=(12, 4))
         self.claim_template_path_var = tk.StringVar()
         template_controls = ttk.Frame(form, style="Surface.TFrame")
-        template_controls.grid(row=4, column=1, sticky="ew", pady=(12, 4))
+        template_controls.grid(row=5, column=1, sticky="ew", pady=(12, 4))
         template_controls.columnconfigure(0, weight=1)
         self.claim_template_entry = ttk.Entry(
             template_controls,
@@ -4548,7 +5413,7 @@ class FieldNoteApp(tk.Tk):
         ).grid(row=0, column=1, padx=(8, 0))
 
         template_help = ttk.Frame(form, style="Surface.TFrame")
-        template_help.grid(row=5, column=1, sticky="ew", pady=(4, 8))
+        template_help.grid(row=6, column=1, sticky="ew", pady=(4, 8))
         ttk.Label(
             template_help,
             text=(
@@ -4574,8 +5439,8 @@ class FieldNoteApp(tk.Tk):
         ).pack(side="right")
 
         actions = ttk.Frame(form, style="Surface.TFrame")
-        actions.grid(row=6, column=1, sticky="w", pady=(12, 0))
-        tk.Button(
+        actions.grid(row=7, column=1, sticky="w", pady=(12, 0))
+        self.claim_generate_button = tk.Button(
             actions,
             text="Сформировать претензию",
             command=self._generate_contractor_claim,
@@ -4589,7 +5454,8 @@ class FieldNoteApp(tk.Tk):
             padx=16,
             pady=8,
             cursor="hand2",
-        ).pack(side="left")
+        )
+        self.claim_generate_button.pack(side="left")
         self.claim_status_label = tk.Label(
             actions,
             text="",
@@ -4631,6 +5497,13 @@ class FieldNoteApp(tk.Tk):
                     FROM contractors
                     WHERE is_our_organization = 0
                     ORDER BY organization_name COLLATE NOCASE
+                    """
+                ).fetchall()
+                our_organization_rows = connection.execute(
+                    """
+                    SELECT organization_name
+                    FROM contractors
+                    WHERE is_our_organization = 1
                     """
                 ).fetchall()
         except sqlite3.Error as error:
@@ -4707,17 +5580,22 @@ class FieldNoteApp(tk.Tk):
             if str(name or "").strip()
         }
         contractor_names.update(historical_contractors)
-        contractor_values = sorted(
+        self.claim_contractor_options = _claim_available_contractor_names(
             contractor_names,
-            key=lambda name: (name.casefold(), name),
+            (
+                name
+                for (name,) in our_organization_rows
+            ),
         )
-        self.claim_contractor_options = tuple(contractor_values)
         self.claim_contractor_combo.configure(
             values=self.claim_contractor_options
         )
-        if self.claim_contractor_combo.get() not in contractor_values:
+        if (
+            self.claim_contractor_combo.get()
+            not in self.claim_contractor_options
+        ):
             self.claim_contractor_combo.set("")
-        self._refresh_claim_contract_options()
+        self._on_claim_mode_changed()
         return True
 
     def _on_claim_contractor_typed(self, _event=None):
@@ -4736,6 +5614,24 @@ class FieldNoteApp(tk.Tk):
             self._refresh_claim_contract_options()
 
     def _on_claim_contractor_selected(self, _event=None):
+        self._refresh_claim_contract_options()
+
+    def _on_claim_mode_changed(self):
+        if self.claim_mode_var.get() == "protocols":
+            self.claim_contractor_label.grid_remove()
+            self.claim_contractor_combo.grid_remove()
+            self.claim_contract_label.grid_remove()
+            self.claim_contract_frame.grid_remove()
+            self.claim_generate_button.configure(
+                text="Сформировать претензии подрядчикам"
+            )
+            return
+
+        self.claim_contractor_label.grid()
+        self.claim_contractor_combo.grid()
+        self.claim_generate_button.configure(
+            text="Сформировать претензию"
+        )
         self._refresh_claim_contract_options()
 
     def _refresh_claim_contract_options(self):
@@ -4759,53 +5655,10 @@ class FieldNoteApp(tk.Tk):
 
         try:
             with sqlite3.connect(DB_PATH) as connection:
-                contractor = connection.execute(
-                    """
-                    SELECT id, contract_number, contract_date,
-                           contract_subject
-                    FROM contractors
-                    WHERE organization_name = ? AND is_our_organization = 0
-                    ORDER BY id
-                    LIMIT 1
-                    """,
-                    (contractor_name,),
-                ).fetchone()
-                contract_rows = []
-                if contractor:
-                    contractor_id, number, date, subject = contractor
-                    if number or date or subject:
-                        contract_rows.append(
-                            (
-                                f"legacy:{contractor_id}",
-                                number,
-                                date,
-                                subject,
-                            )
-                        )
-                    contract_rows.extend(
-                        (
-                            f"contract:{contract_id}",
-                            contract_number,
-                            contract_date,
-                            contract_subject,
-                        )
-                        for (
-                            contract_id,
-                            contract_number,
-                            contract_date,
-                            contract_subject,
-                        ) in connection.execute(
-                            """
-                            SELECT id, contract_number, contract_date,
-                                   contract_subject
-                            FROM contractor_contracts
-                            WHERE contractor_id = ?
-                            ORDER BY sort_order, id
-                            """,
-                            (contractor_id,),
-                        ).fetchall()
-                        if contract_number or contract_date or contract_subject
-                    )
+                contract_rows = _claim_contractor_contract_rows(
+                    connection,
+                    contractor_name,
+                )
         except sqlite3.Error as error:
             messagebox.showerror(
                 "Не удалось загрузить договоры подрядчика",
@@ -4818,22 +5671,18 @@ class FieldNoteApp(tk.Tk):
             return
 
         contracts = []
-        seen_details = set()
         for key, number, date, subject in contract_rows:
-            details = tuple(
-                str(value or "").strip()
-                for value in (number, date, subject)
-            )
-            if details in seen_details:
-                continue
-            seen_details.add(details)
             contracts.append(
                 {
                     "key": key,
-                    "number": details[0],
-                    "date": details[1],
-                    "subject": details[2],
-                    "label": self._format_protocol_contract(*details),
+                    "number": number,
+                    "date": date,
+                    "subject": subject,
+                    "label": self._format_protocol_contract(
+                        number,
+                        date,
+                        subject,
+                    ),
                 }
             )
 
@@ -5028,7 +5877,136 @@ class FieldNoteApp(tk.Tk):
         fields_text.focus_set()
         self.wait_window(dialog)
 
+    def _generate_batch_contractor_claims(
+        self,
+        selected_protocols,
+        include_absence,
+        include_nonperformance,
+        template_path,
+    ):
+        try:
+            with closing(sqlite3.connect(DB_PATH)) as connection:
+                our_organization_rows = connection.execute(
+                    """
+                    SELECT organization_name
+                    FROM contractors
+                    WHERE is_our_organization = 1
+                    """
+                ).fetchall()
+            contractor_names = _claim_available_contractor_names(
+                self.claim_contractor_options,
+                (
+                    name
+                    for (name,) in our_organization_rows
+                ),
+            )
+            targets = _claim_batch_targets(
+                selected_protocols,
+                contractor_names,
+                include_absence,
+                include_nonperformance,
+            )
+            if not targets:
+                messagebox.showwarning(
+                    "Основания для претензий не найдены",
+                    "В выбранных протоколах нет подрядчиков, "
+                    "подходящих под выбранные основания.",
+                    parent=self,
+                )
+                return
+
+            documents = []
+            with closing(sqlite3.connect(DB_PATH)) as connection:
+                for target in targets:
+                    contract_rows = _claim_contractor_contract_rows(
+                        connection,
+                        target["contractor_name"],
+                    )
+                    contracts = [
+                        {
+                            "number": contract_row[1],
+                            "date": contract_row[2],
+                            "subject": contract_row[3],
+                        }
+                        for contract_row in contract_rows
+                    ]
+                    target["selected_contracts"] = _claim_batch_contracts(
+                        contracts,
+                        target["unfulfilled_items"],
+                        target["absences"],
+                    )
+            for target in targets:
+                document = _build_contractor_claim_document(
+                    target["contractor_name"],
+                    target["protocols"],
+                    include_absence,
+                    include_nonperformance,
+                    target["selected_contracts"],
+                    template_path,
+                )
+                documents.append((target["contractor_name"], document))
+        except (
+            OSError,
+            sqlite3.Error,
+            ValueError,
+            KeyError,
+            zipfile.BadZipFile,
+            PackageNotFoundError,
+            XMLSyntaxError,
+        ) as error:
+            messagebox.showerror(
+                "Не удалось сформировать претензии",
+                str(error),
+                parent=self,
+            )
+            return
+
+        output_dir = filedialog.askdirectory(
+            parent=self,
+            title="Выберите папку для претензий",
+            mustexist=True,
+        )
+        if not output_dir:
+            return
+
+        saved_paths = []
+        reserved_names = set()
+        try:
+            for contractor_name, document in documents:
+                output_path = _claim_batch_output_path(
+                    output_dir,
+                    contractor_name,
+                    reserved_names,
+                )
+                document.save(str(output_path))
+                saved_paths.append(output_path)
+        except OSError as error:
+            messagebox.showerror(
+                "Не удалось сохранить все претензии",
+                f"{error}\nУже сохранено документов: "
+                f"{len(saved_paths)} из {len(documents)}.",
+                parent=self,
+            )
+            return
+
+        skipped_count = len(self.claim_contractor_options) - len(documents)
+        self.claim_status_label.configure(
+            text=(
+                f"Сохранено претензий: {len(saved_paths)}; "
+                f"без оснований пропущено подрядчиков: {skipped_count}."
+            ),
+            foreground=COLORS["accent"],
+        )
+        messagebox.showinfo(
+            "Претензии сформированы",
+            f"Сохранено документов: {len(saved_paths)}.\n"
+            f"Подрядчиков без выбранных оснований: {skipped_count}.\n"
+            f"Папка: {output_dir}",
+            parent=self,
+        )
+
     def _generate_contractor_claim(self):
+        batch_mode = self.claim_mode_var.get() == "protocols"
         contractor_name = self.claim_contractor_combo.get().strip()
         selected_indices = self.claim_protocol_list.curselection()
         include_absence = self.claim_include_absence_var.get()
@@ -5036,14 +6014,17 @@ class FieldNoteApp(tk.Tk):
             self.claim_include_nonperformance_var.get()
         )
         template_path = Path(self.claim_template_path_var.get().strip())
-        if not contractor_name:
+        if not batch_mode and not contractor_name:
             messagebox.showwarning(
                 "Не выбран подрядчик",
                 "Выберите подрядчика для претензии.",
                 parent=self,
             )
             return
-        if contractor_name not in self.claim_contractor_options:
+        if (
+            not batch_mode
+            and contractor_name not in self.claim_contractor_options
+        ):
             messagebox.showwarning(
                 "Подрядчик не выбран из списка",
                 "Введите часть наименования и выберите подрядчика "
@@ -5051,7 +6032,10 @@ class FieldNoteApp(tk.Tk):
                 parent=self,
             )
             return
-        if self.claim_contract_contractor != contractor_name:
+        if (
+            not batch_mode
+            and self.claim_contract_contractor != contractor_name
+        ):
             self._refresh_claim_contract_options()
         if not selected_indices:
             messagebox.showwarning(
@@ -5090,6 +6074,15 @@ class FieldNoteApp(tk.Tk):
             self._refresh_claim_options()
             return
 
+        if batch_mode:
+            self._generate_batch_contractor_claims(
+                selected_protocols,
+                include_absence,
+                include_nonperformance,
+                template_path,
+            )
+            return
+
         selected_contracts = [
             option
             for option, variable in self.claim_contract_vars
@@ -5104,177 +6097,14 @@ class FieldNoteApp(tk.Tk):
             return
 
         try:
-            absences, unfulfilled_items = _claim_protocol_incidents(
-                selected_protocols,
+            document = _build_contractor_claim_document(
                 contractor_name,
+                selected_protocols,
                 include_absence,
                 include_nonperformance,
-            )
-            document = Document(str(template_path))
-            _process_claim_template_conditionals(
-                document,
-                {
-                    "include_nonperformance": (
-                        include_nonperformance and bool(unfulfilled_items)
-                    ),
-                    "include_absence": include_absence and bool(absences),
-                    "include_nonperformance_and_absence": (
-                        include_nonperformance
-                        and include_absence
-                        and bool(unfulfilled_items)
-                        and bool(absences)
-                    ),
-                },
-            )
-            found_fields = _docx_template_fields(document)
-            unknown_fields = sorted(
-                found_fields.difference(CLAIM_TEMPLATE_FIELDS)
-            )
-            if unknown_fields:
-                raise ValueError(
-                    "В шаблоне найдены неизвестные поля: "
-                    + ", ".join(f"{{{{{field}}}}}" for field in unknown_fields)
-                    + ". Проверьте список доступных полей."
-                )
-
-            with sqlite3.connect(DB_PATH) as connection:
-                settings = dict(
-                    connection.execute(
-                        """
-                        SELECT key, value
-                        FROM object_settings
-                        WHERE key IN (
-                            'our_org_name', 'our_org_short_name',
-                            'our_org_inn', 'our_org_kpp', 'our_org_ogrn',
-                            'our_org_address', 'object_name',
-                            'fine_task_delay',
-                            'fine_task_delay_adjusted',
-                            'fine_task_delay_effective_date',
-                            'fine_task_delay_previous',
-                            'fine_meeting_absence',
-                            'fine_meeting_absence_adjusted',
-                            'fine_meeting_absence_effective_date',
-                            'fine_meeting_absence_previous'
-                        )
-                        """
-                    ).fetchall()
-                )
-                contractor = connection.execute(
-                    """
-                    SELECT inn, email, legal_address, director_position
-                    FROM contractors
-                    WHERE organization_name = ?
-                    ORDER BY id
-                    LIMIT 1
-                    """,
-                    (contractor_name,),
-                ).fetchone()
-
-            protocols_text = [
-                f'№{protocol["number"] or "—"}'
-                for protocol in selected_protocols
-            ]
-            dates_text = [
-                protocol["date"] or "—"
-                for protocol in selected_protocols
-            ]
-            if unfulfilled_items:
-                for paragraph in list(_iter_docx_paragraphs(document)):
-                    if re.search(
-                        r"\{\{\s*unfulfilled_items\s*\}\}",
-                        paragraph.text,
-                    ):
-                        _insert_claim_unfulfilled_table(
-                            document,
-                            paragraph,
-                            unfulfilled_items,
-                        )
-            task_fine_amount = _calculate_claim_fine(
-                settings,
                 selected_contracts,
-                unfulfilled_items,
+                template_path,
             )
-            absence_fine_amount = _calculate_claim_absence_fine(
-                settings,
-                selected_contracts,
-                absences,
-            )
-            values = {
-                "claim_date": datetime.now().strftime("%d.%m.%Y"),
-                "organization_name": _format_claim_organization_name(
-                    settings.get("our_org_name", "")
-                ),
-                "organization_short_name": settings.get(
-                    "our_org_short_name",
-                    "",
-                ),
-                "organization_inn": settings.get("our_org_inn", ""),
-                "organization_kpp": settings.get("our_org_kpp", ""),
-                "organization_ogrn": settings.get("our_org_ogrn", ""),
-                "organization_address": settings.get(
-                    "our_org_address",
-                    "",
-                ),
-                "object_name": settings.get("object_name", ""),
-                "contractor_name": contractor_name,
-                "contractor_inn": contractor[0] if contractor else "",
-                "contractor_email": contractor[1] if contractor else "",
-                "contractor_address": _format_claim_address(
-                    contractor[2] if contractor else ""
-                ),
-                "contractor_director_position_dative": (
-                    _format_claim_director_position_dative(contractor[3])
-                    if contractor
-                    else ""
-                ),
-                "contract_sentence": _format_claim_contract_sentence(
-                    selected_contracts,
-                ),
-                "claim_fine_amount": task_fine_amount,
-                "claim_total_fine_amount": _calculate_claim_total_fine_amount(
-                    task_fine_amount,
-                    absence_fine_amount,
-                ),
-                "absence_fine_amount": absence_fine_amount,
-                "absence_fine_rate": _calculate_claim_absence_fine_rate(
-                    settings,
-                    selected_contracts,
-                ),
-                "protocol_numbers": "; ".join(protocols_text),
-                "protocol_dates": "; ".join(dates_text),
-                "meeting_dates": "; ".join(dates_text),
-                "absence_details": "\n".join(
-                    f"{label}: подрядчик отсутствовал на совещании."
-                    for label in absences
-                ),
-                "absence_protocols": "; ".join(
-                    label.split(" от ", 1)[0]
-                    for label in absences
-                ),
-                "absence_dates": _claim_absence_dates(absences),
-                "claim_protocol_references": (
-                    _format_claim_protocol_references(
-                        selected_protocols,
-                        unfulfilled_items,
-                        absences,
-                    )
-                ),
-                "unfulfilled_items": "",
-                "unfulfilled_count": sum(
-                    group["count"] for group in unfulfilled_items
-                ),
-            }
-            for paragraph in _iter_docx_paragraphs(document):
-                if re.search(
-                    r"\{\{\s*claim_protocol_references\s*\}\}",
-                    paragraph.text,
-                ):
-                    _replace_claim_protocol_reference_field(
-                        paragraph,
-                        values["claim_protocol_references"],
-                    )
-                else:
-                    _replace_docx_paragraph_fields(paragraph, values)
 
             contractor_part = re.sub(
                 r'[<>:/\\|?*\x00-\x1f]',
@@ -9513,7 +10343,7 @@ class FieldNoteApp(tk.Tk):
                     text_widget = tk.Text(
                         cell,
                         width=1,
-                        height=2,
+                        height=3,
                         wrap=tk.WORD,
                         background=COLORS["surface"],
                         foreground=COLORS["text"],
@@ -9541,12 +10371,6 @@ class FieldNoteApp(tk.Tk):
                     )
                     text_widget.bind(
                         "<KeyRelease>",
-                        lambda _event, widget=text_widget:
-                        self._schedule_text_resize(widget),
-                        add="+",
-                    )
-                    text_widget.bind(
-                        "<Configure>",
                         lambda _event, widget=text_widget:
                         self._schedule_text_resize(widget),
                         add="+",
@@ -9910,7 +10734,7 @@ class FieldNoteApp(tk.Tk):
             )
 
         self.protocol_basis_task_rows.columnconfigure(0, weight=1)
-        self.after_idle(self._align_protocol_basis_task_columns)
+        self._schedule_align_protocol_basis_task_columns()
         self._update_protocol_basis_task_scrollregion()
 
     def _set_protocol_basis_task_status(self, row_data):
@@ -9998,16 +10822,21 @@ class FieldNoteApp(tk.Tk):
             width=event.width,
         )
         self._update_protocol_basis_task_scrollregion()
+        self._schedule_align_protocol_basis_task_columns()
 
     def _update_protocol_basis_task_scrollregion(self):
         self.protocol_basis_task_canvas.configure(
             scrollregion=self.protocol_basis_task_canvas.bbox("all")
         )
-        self.after_idle(
-            lambda: self.after_idle(
-                self._sync_protocol_basis_task_scrollbar
-            )
+        if self._protocol_basis_task_sync_after is not None:
+            self.after_cancel(self._protocol_basis_task_sync_after)
+        self._protocol_basis_task_sync_after = self.after_idle(
+            self._sync_protocol_basis_task_scrollbar_debounced
         )
+
+    def _sync_protocol_basis_task_scrollbar_debounced(self):
+        self._protocol_basis_task_sync_after = None
+        self._sync_protocol_basis_task_scrollbar()
 
     def _sync_protocol_basis_task_scrollbar(self):
         bounds = self.protocol_basis_task_canvas.bbox("all")
@@ -10036,14 +10865,14 @@ class FieldNoteApp(tk.Tk):
                 self.protocol_basis_task_header.grid_configure(padx=0)
                 if self._protocol_basis_task_scroll_position is None:
                     self.protocol_basis_task_canvas.yview_moveto(0)
-            self.after_idle(self._align_protocol_basis_task_columns)
+            self._schedule_align_protocol_basis_task_columns()
         else:
             if (
                 not needs_scrollbar
                 and self._protocol_basis_task_scroll_position is None
             ):
                 self.protocol_basis_task_canvas.yview_moveto(0)
-            self._align_protocol_basis_task_columns()
+            self._schedule_align_protocol_basis_task_columns()
 
         if (
             needs_scrollbar
@@ -10067,48 +10896,60 @@ class FieldNoteApp(tk.Tk):
             )
         self._protocol_basis_task_scroll_position = None
 
+    def _schedule_align_protocol_basis_task_columns(self):
+        if self._protocol_basis_task_align_after is not None:
+            self.after_cancel(self._protocol_basis_task_align_after)
+        self._protocol_basis_task_align_after = self.after_idle(
+            self._align_protocol_basis_task_columns_debounced
+        )
+
+    def _align_protocol_basis_task_columns_debounced(self):
+        self._protocol_basis_task_align_after = None
+        self._align_protocol_basis_task_columns()
+
     def _align_protocol_basis_task_columns(self):
         canvas_width = self.protocol_basis_task_canvas.winfo_width()
         if canvas_width <= 1:
             return
-
         column_weights = self.protocol_basis_task_column_weights
         total_weight = sum(column_weights)
-        widths = [
-            canvas_width * weight // total_weight
-            for weight in column_weights
-        ]
-        widths[-1] += canvas_width - sum(widths)
-        for column, column_width in enumerate(widths):
+        for column, weight in enumerate(column_weights):
             self.protocol_basis_task_header.grid_columnconfigure(
                 column,
-                minsize=column_width,
-                weight=0,
-                uniform="",
+                weight=weight,
+                uniform="basis-task-column",
+            )
+            column_width = max(
+                16,
+                canvas_width * weight // total_weight - 20,
             )
             self.protocol_basis_task_header_labels[column].configure(
-                wraplength=max(16, column_width - 20)
+                wraplength=column_width
             )
 
         for row_data in self.protocol_basis_task_row_data:
             row_frame = row_data["frame"]
-            for column, column_width in enumerate(widths):
+            for column, weight in enumerate(column_weights):
                 row_frame.grid_columnconfigure(
                     column,
-                    minsize=column_width,
-                    weight=0,
-                    uniform="",
+                    weight=weight,
+                    uniform="basis-task-column",
                 )
-                cell = row_frame.grid_slaves(row=0, column=column)[0]
-                if column < 4:
-                    first_child = cell.winfo_children()[0]
-                    if isinstance(first_child, tk.Label):
-                        first_child.configure(
-                            wraplength=max(16, column_width - 16)
-                        )
+                cell = row_data["cells"][column]
+                column_width = max(
+                    16,
+                    canvas_width * weight // total_weight - 16,
+                )
+                for child in cell.winfo_children():
+                    if isinstance(child, tk.Label):
+                        child.configure(wraplength=column_width)
+                if column == 1:
+                    label = row_data["cell_labels"][column]
+                    if isinstance(label, tk.Text):
+                        label.configure(width=1)
                 elif column == 5:
                     row_data["next_meeting_checkbox"].configure(
-                        wraplength=max(16, column_width - 16)
+                        wraplength=column_width
                     )
 
     def _get_protocol_steps(self):
@@ -12041,7 +12882,9 @@ class FieldNoteApp(tk.Tk):
             form,
             text=(
                 "Токен и ID чата хранятся локально в зашифрованном виде "
-                "и доступны только вашей учетной записи Windows."
+                "и доступны только вашей учетной записи Windows.\n"
+                "Убедитесь, что указан верный ID чата и отправка сводок "
+                "разрешена правилами безопасности вашей компании."
             ),
             background=COLORS["surface"],
             foreground=COLORS["muted"],
@@ -12143,6 +12986,41 @@ class FieldNoteApp(tk.Tk):
                 pady=8,
                 cursor="hand2",
             ).pack(side="left", padx=(0, 8))
+
+        ttk.Separator(form, orient="horizontal").grid(
+            row=19,
+            column=0,
+            sticky="ew",
+            pady=(24, 20),
+        )
+        ttk.Label(
+            form,
+            text="Лицензионное соглашение",
+            style="Section.TLabel",
+        ).grid(row=20, column=0, sticky="w")
+        tk.Label(
+            form,
+            text="Можно повторно прочитать условия использования программы.",
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).grid(row=21, column=0, sticky="ew", pady=(8, 12))
+        tk.Button(
+            form,
+            text="Прочитать соглашение",
+            command=self._show_license_from_settings,
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=14,
+            pady=8,
+            cursor="hand2",
+        ).grid(row=22, column=0, sticky="w")
 
     @staticmethod
     def _validate_application_backup(path):

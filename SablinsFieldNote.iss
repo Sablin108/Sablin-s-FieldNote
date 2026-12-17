@@ -2,6 +2,9 @@
 #define AppVersion "1.0.2"
 #define AppPublisher "Sablin"
 #define AppExeName "Sablin's FieldNote.exe"
+#ifndef DistDir
+#define DistDir "dist-build"
+#endif
 
 [Setup]
 AppId={{B26FA43D-54A8-4D1F-BA7D-7EE5A96F7BB1}
@@ -16,6 +19,7 @@ SetupIconFile=assets\app.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 Compression=lzma
 SolidCompression=yes
+LicenseFile=LICENSE.txt
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
@@ -28,7 +32,7 @@ Name: "desktopicon"; Description: "Создать ярлык на рабочем
 Name: "cleanprofile"; Description: "Начать с чистой базы данных"; GroupDescription: "Данные:"; Flags: unchecked
 
 [Files]
-Source: "dist-build\Sablin's FieldNote\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+Source: "{#DistDir}\Sablin's FieldNote\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"
