@@ -643,6 +643,34 @@ class ClaimRegressionTests(unittest.TestCase):
 
 
 class ProtocolDraftRegressionTests(unittest.TestCase):
+    def test_app_version_is_1_0_3(self):
+        self.assertEqual(app.APP_VERSION, "1.0.3")
+
+    def test_previous_basis_details_show_status_and_previous_new_due_date(self):
+        details = app._protocol_basis_previous_details(
+            {
+                "previous_status": "Не выполнено",
+                "previous_due_date": "20.05.2026",
+            }
+        )
+        self.assertEqual(
+            details,
+            "(ранее: Не выполнено; Новый срок: 20.05.2026)",
+        )
+
+    def test_previous_basis_details_support_old_saved_tasks(self):
+        details = app._protocol_basis_previous_details(
+            {
+                "previous_status": "В работе",
+                "initial_due_date": "12.05.2026",
+                "due_date": "20.05.2026",
+            }
+        )
+        self.assertEqual(
+            details,
+            "(ранее: В работе; Новый срок: 20.05.2026)",
+        )
+
     def test_empty_form_does_not_create_draft(self):
         draft = {
             "general": {},

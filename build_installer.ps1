@@ -185,4 +185,4 @@ Invoke-NativeWithTimeout `
     -TimeoutSeconds 900 `
     -LogPrefix "inno"
 
-Write-Host "Done: installer\SablinsFieldNote-Setup-1.0.2.exe"
+Write-Host "Done: installer\SablinsFieldNote-Setup-1.0.3.exe"

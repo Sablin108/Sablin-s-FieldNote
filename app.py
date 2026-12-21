@@ -73,7 +73,7 @@ PROTOCOL_PAGE_NUMBER_OFFSET_MM = 5
 PROTOCOL_PREVIEW_BACKGROUND = "#FFFFFF"
 PROTOCOL_PREVIEW_FOREGROUND = "#000000"
 CONTRACT_DATE_PLACEHOLDER = "ДД/ММ/ГГГГ"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 
 
 def _basis_task_column_widths(canvas_width, column_weights):
@@ -2912,6 +2912,28 @@ def _split_protocol_signatory(value):
     if not match:
         return signatory, ""
     return match.group(1).strip(), match.group(2).strip()
+
+
+def _protocol_basis_previous_details(task):
+    status = str(task.get("previous_status") or "").strip()
+    if not status:
+        return ""
+    details = [f"ранее: {status}"]
+    previous_due_date = str(
+        task.get("previous_due_date")
+        or ""
+    ).strip()
+    if not previous_due_date and status in ("Не выполнено", "В работе"):
+        initial_due_date = str(
+            task.get("initial_due_date")
+            or ""
+        ).strip()
+        due_date = str(task.get("due_date") or "").strip()
+        if due_date and due_date != initial_due_date:
+            previous_due_date = due_date
+    if previous_due_date:
+        details.append(f"Новый срок: {previous_due_date}")
+    return f"({'; '.join(details)})"
 
 
 def _protocol_acknowledgment_parts(acknowledgment):
@@ -10479,23 +10501,6 @@ class FieldNoteApp(tk.Tk):
             initial_status = task.pop("_entry_status", "")
             initial_new_due_date = task.pop("_entry_new_due_date", "")
             initial_next_meeting = task.pop("_entry_next_meeting", False)
-            previous_status = str(task.get("previous_status") or "").strip()
-            if not initial_status and previous_status in (
-                "Выполнено",
-                "Не выполнено",
-                "В работе",
-                "На проверке",
-            ):
-                initial_status = previous_status
-            if not initial_new_due_date and previous_status in (
-                "Не выполнено",
-                "В работе",
-            ):
-                initial_new_due_date = str(
-                    task.get("due_date")
-                    or task.get("initial_due_date")
-                    or ""
-                ).strip()
             row_frame = ttk.Frame(
                 self.protocol_basis_task_rows,
                 style="Surface.TFrame",
@@ -10538,7 +10543,11 @@ class FieldNoteApp(tk.Tk):
                     "\n".join(
                         value for value in organization_details if value
                     ),
-                    str(task.get("due_date") or ""),
+                    str(
+                        task.get("initial_due_date")
+                        or task.get("due_date")
+                        or ""
+                    ),
                 )
             manual_content_text = None
             manual_organization_var = None
@@ -10772,11 +10781,11 @@ class FieldNoteApp(tk.Tk):
                 width=8,
             )
             status_combo.pack(fill="x", padx=4, pady=4)
-            previous_status = str(task.get("previous_status") or "").strip()
-            if previous_status:
+            previous_details = _protocol_basis_previous_details(task)
+            if previous_details:
                 tk.Label(
                     status_cell,
-                    text=f"(ранее: {previous_status})",
+                    text=previous_details,
                     background=COLORS["surface"],
                     foreground=COLORS["muted"],
                     font=("Segoe UI", 8),
@@ -12354,6 +12363,7 @@ class FieldNoteApp(tk.Tk):
                 deferred_task["initial_due_date"] = original_due_date
                 deferred_task["due_date"] = new_due_date
                 deferred_task["previous_status"] = status
+                deferred_task["previous_due_date"] = new_due_date
                 deferred_tasks.append(deferred_task)
                 continue
 
@@ -12366,6 +12376,7 @@ class FieldNoteApp(tk.Tk):
             carried_task["initial_due_date"] = original_due_date
             carried_task["due_date"] = new_due_date
             carried_task["previous_status"] = status
+            carried_task["previous_due_date"] = new_due_date
             carried_tasks.append(carried_task)
 
         basis_tasks.sort(
