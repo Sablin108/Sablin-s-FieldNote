@@ -10479,6 +10479,23 @@ class FieldNoteApp(tk.Tk):
             initial_status = task.pop("_entry_status", "")
             initial_new_due_date = task.pop("_entry_new_due_date", "")
             initial_next_meeting = task.pop("_entry_next_meeting", False)
+            previous_status = str(task.get("previous_status") or "").strip()
+            if not initial_status and previous_status in (
+                "Выполнено",
+                "Не выполнено",
+                "В работе",
+                "На проверке",
+            ):
+                initial_status = previous_status
+            if not initial_new_due_date and previous_status in (
+                "Не выполнено",
+                "В работе",
+            ):
+                initial_new_due_date = str(
+                    task.get("due_date")
+                    or task.get("initial_due_date")
+                    or ""
+                ).strip()
             row_frame = ttk.Frame(
                 self.protocol_basis_task_rows,
                 style="Surface.TFrame",
@@ -11979,15 +11996,34 @@ class FieldNoteApp(tk.Tk):
             if not organization:
                 continue
             name = task.get("responsible_person", "").strip()
-            authority = self._format_protocol_authority(
-                task.get("authority_document", "")
-            )
+            authority_document = task.get("authority_document", "").strip()
+            if not authority_document:
+                organization_data = self.protocol_organizations.get(
+                    organization,
+                    {},
+                )
+                authority_document = organization_data.get(
+                    "authority_documents",
+                    {},
+                ).get(name, "")
+            authority = self._format_protocol_authority(authority_document)
             signatory = self._format_protocol_initials(name) if name else ""
             if signatory and authority:
                 signatory += f" ({authority})"
             people = people_by_organization.setdefault(organization, [])
-            if signatory not in people:
+            existing_index = next(
+                (
+                    index
+                    for index, existing in enumerate(people)
+                    if _split_protocol_signatory(existing)[0].casefold()
+                    == self._format_protocol_initials(name).casefold()
+                ),
+                None,
+            )
+            if existing_index is None:
                 people.append(signatory)
+            elif signatory and "(Действующий на основании " in signatory:
+                people[existing_index] = signatory
         return [
             {
                 "organization": organization,

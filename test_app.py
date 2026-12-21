@@ -765,6 +765,49 @@ class ProtocolDraftRegressionTests(unittest.TestCase):
             6,
         )
 
+    def test_acknowledgments_fill_missing_authority_and_deduplicate_name(self):
+        window = SimpleNamespace(
+            protocol_organizations={
+                "ООО «Тест»": {
+                    "authority_documents": {
+                        "Иванов Иван Иванович": "Устав",
+                    },
+                },
+            },
+            _contractor_sort_key=lambda item: (
+                item[0],
+                "",
+                str(item[2]).casefold(),
+            ),
+            _format_protocol_authority=(
+                app.FieldNoteApp._format_protocol_authority
+            ),
+            _format_protocol_initials=(
+                app.FieldNoteApp._format_protocol_initials
+            ),
+        )
+        acknowledgments = app.FieldNoteApp._get_protocol_acknowledgments(
+            window,
+            [
+                {
+                    "organization": "ООО «Тест»",
+                    "responsible_person": "Иванов Иван Иванович",
+                    "authority_document": "",
+                },
+                {
+                    "organization": "ООО «Тест»",
+                    "responsible_person": "Иванов Иван Иванович",
+                    "authority_document": "Устав",
+                },
+            ],
+        )
+        self.assertEqual(len(acknowledgments), 1)
+        self.assertEqual(len(acknowledgments[0]["signatories"]), 1)
+        self.assertIn(
+            "(Действующий на основании Устава)",
+            acknowledgments[0]["signatories"][0],
+        )
+
     def test_contractor_tab_widget_is_not_treated_as_protocol_widget(self):
         root = tk.Tk()
         root.withdraw()
