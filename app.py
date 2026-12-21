@@ -4706,6 +4706,7 @@ class FieldNoteApp(tk.Tk):
             )
             if general.get("manual_basis"):
                 self.protocol_manual_basis_fields.grid()
+                self.protocol_task_sort_frame.pack(side="right")
             else:
                 self.protocol_manual_basis_fields.grid_remove()
 
@@ -9815,6 +9816,7 @@ class FieldNoteApp(tk.Tk):
                     padx=4,
                     pady=4,
                 )
+            self._sort_protocol_basis_tasks_for_step_two()
             return
 
         people = organization["people"]
@@ -9856,6 +9858,7 @@ class FieldNoteApp(tk.Tk):
             row_data["contract_var"].set(previous_contract)
         else:
             row_data["contract_var"].set("")
+        self._sort_protocol_basis_tasks_for_step_two()
 
     def _refresh_protocol_organizations(self):
         self.protocol_organizations = self._load_protocol_organizations()
@@ -10070,7 +10073,7 @@ class FieldNoteApp(tk.Tk):
             return
         sorted_rows = self._sort_protocol_items(
             rows,
-            lambda row: str(row["task"].get("organization") or "").strip(),
+            self._get_protocol_basis_row_organization,
             self._is_protocol_basis_task_complete,
         )
         rows[:] = sorted_rows
@@ -10099,6 +10102,16 @@ class FieldNoteApp(tk.Tk):
         return status in ("Выполнено", "На проверке") or bool(
             self._get_protocol_date_value(row_data["new_due_date_entry"])
         )
+
+    @staticmethod
+    def _get_protocol_basis_row_organization(row_data):
+        task = row_data.get("task")
+        if isinstance(task, dict):
+            return str(task.get("organization") or "").strip()
+        organization_var = row_data.get("organization_var")
+        if organization_var is not None:
+            return str(organization_var.get() or "").strip()
+        return ""
 
     def _resize_protocol_table(self, event):
         self.protocol_canvas.itemconfigure(
@@ -10380,7 +10393,7 @@ class FieldNoteApp(tk.Tk):
         if manual_mode:
             self.protocol_manual_basis_fields.grid()
             self.protocol_basis_task_manual_mode = True
-            self.protocol_task_sort_frame.pack_forget()
+            self.protocol_task_sort_frame.pack(side="right")
             self._render_protocol_basis_tasks(
                 tasks=[{}],
                 manual_mode=True,
@@ -10962,6 +10975,7 @@ class FieldNoteApp(tk.Tk):
         self.protocol_basis_task_rows.columnconfigure(0, weight=1)
         self._schedule_align_protocol_basis_task_columns()
         self._update_protocol_basis_task_scrollregion()
+        self._sort_protocol_basis_tasks_for_step_two()
 
     def _set_protocol_basis_task_status(self, row_data):
         self._set_protocol_basis_task_date_state(row_data)

@@ -646,6 +646,31 @@ class ProtocolDraftRegressionTests(unittest.TestCase):
     def test_app_version_is_1_0_3(self):
         self.assertEqual(app.APP_VERSION, "1.0.3")
 
+    def test_manual_basis_rows_support_organization_sorting(self):
+        class Value:
+            def __init__(self, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+        row_b = {"organization_var": Value("ООО «Бета»")}
+        row_a = {"organization_var": Value("ООО «Альфа»")}
+        window = SimpleNamespace(
+            protocol_task_sort_var=Value("По алфавитному порядку"),
+            _contractor_sort_key=lambda item: (
+                item[0],
+                "",
+                str(item[2]).casefold(),
+            ),
+        )
+        sorted_rows = app.FieldNoteApp._sort_protocol_items(
+            window,
+            [row_b, row_a],
+            app.FieldNoteApp._get_protocol_basis_row_organization,
+        )
+        self.assertIs(sorted_rows[0], row_a)
+
     def test_previous_basis_details_show_status_and_previous_new_due_date(self):
         details = app._protocol_basis_previous_details(
             {
