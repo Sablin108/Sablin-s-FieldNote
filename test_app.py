@@ -646,6 +646,33 @@ class ProtocolDraftRegressionTests(unittest.TestCase):
     def test_app_version_is_1_0_3(self):
         self.assertEqual(app.APP_VERSION, "1.0.3")
 
+    def test_preview_basis_tasks_follow_selected_sort_mode(self):
+        class Value:
+            def get(self):
+                return "По убыванию количества задач"
+
+        window = SimpleNamespace(
+            protocol_task_sort_var=Value(),
+            _contractor_sort_key=lambda item: (
+                item[0],
+                "",
+                str(item[2]).casefold(),
+            ),
+        )
+        tasks = [
+            {"organization": "ООО «Альфа»"},
+            {"organization": "ООО «Бета»"},
+            {"organization": "ООО «Альфа»"},
+        ]
+        sorted_tasks = app.FieldNoteApp._sort_protocol_task_dicts(
+            window,
+            tasks,
+        )
+        self.assertEqual(
+            [task["organization"] for task in sorted_tasks],
+            ["ООО «Альфа»", "ООО «Альфа»", "ООО «Бета»"],
+        )
+
     def test_manual_basis_rows_support_organization_sorting(self):
         class Value:
             def __init__(self, value):

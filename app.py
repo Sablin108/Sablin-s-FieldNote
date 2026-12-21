@@ -3889,7 +3889,19 @@ class FieldNoteApp(tk.Tk):
                         padding=(10, 8))
         style.map("Dark.TEntry",
                   bordercolor=[("focus", COLORS["accent"])],
-                  lightcolor=[("focus", COLORS["accent"])])
+                  lightcolor=[("focus", COLORS["accent"])],
+                  fieldbackground=[
+                      ("readonly", COLORS["surface_alt"]),
+                      ("disabled", COLORS["surface"]),
+                  ],
+                  foreground=[
+                      ("readonly", COLORS["text"]),
+                      ("disabled", COLORS["muted"]),
+                  ],
+                  background=[
+                      ("readonly", COLORS["surface_alt"]),
+                      ("disabled", COLORS["surface"]),
+                  ])
         style.configure(
             "Dark.TSpinbox",
             fieldbackground=COLORS["surface_alt"],
@@ -10067,6 +10079,39 @@ class FieldNoteApp(tk.Tk):
 
         return sorted(items, key=sort_key)
 
+    def _sort_protocol_task_dicts(self, tasks):
+        if not isinstance(tasks, list):
+            return tasks
+        counts = {}
+        for task in tasks:
+            organization = str(task.get("organization") or "").strip()
+            if organization:
+                counts[organization] = counts.get(organization, 0) + 1
+
+        mode = self.protocol_task_sort_var.get()
+
+        def sort_key(task):
+            organization = str(task.get("organization") or "").strip()
+            organization_key = (
+                self._contractor_sort_key((0, "", organization))
+            )
+            empty_group = 1 if not organization else 0
+            if mode == "По убыванию количества задач":
+                return (
+                    empty_group,
+                    -counts.get(organization, 0),
+                    organization_key,
+                )
+            if mode == "По возрастанию количества задач":
+                return (
+                    empty_group,
+                    counts.get(organization, 0),
+                    organization_key,
+                )
+            return (empty_group, organization_key)
+
+        return sorted(tasks, key=sort_key)
+
     def _sort_protocol_basis_tasks_for_step_two(self):
         rows = getattr(self, "protocol_basis_task_row_data", [])
         if not rows:
@@ -10074,7 +10119,6 @@ class FieldNoteApp(tk.Tk):
         sorted_rows = self._sort_protocol_items(
             rows,
             self._get_protocol_basis_row_organization,
-            self._is_protocol_basis_task_complete,
         )
         rows[:] = sorted_rows
         for row_data in rows:
@@ -12393,11 +12437,7 @@ class FieldNoteApp(tk.Tk):
             carried_task["previous_due_date"] = new_due_date
             carried_tasks.append(carried_task)
 
-        basis_tasks.sort(
-            key=lambda task: self._contractor_sort_key(
-                (task["index"], "", task["organization"])
-            )
-        )
+        basis_tasks[:] = self._sort_protocol_task_dicts(basis_tasks)
         return basis_tasks, carried_tasks, deferred_tasks
 
     def _get_protocol_preview_tasks(self):
